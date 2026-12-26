@@ -1,5 +1,6 @@
 //! Bifrost core: direct, encrypted, resumable, verified file transfer.
 
+mod cc;
 mod db;
 pub mod diag;
 pub mod flow;
@@ -12,6 +13,7 @@ pub mod mmc;
 pub const NEVER_EXPIRES_MS: i64 = 253_402_300_799_000;
 pub mod invite;
 mod net;
+mod pack;
 pub mod proto;
 mod receiver;
 mod notice;
@@ -121,6 +123,12 @@ impl Core {
             settings.congestion = "cubic".into();
             settings.congestion_v2 = true;
         }
+        if !settings.congestion_v3 {
+            // Cubic takes every lost packet for congestion: with 1 % loss at
+            // 230 ms it falls to 3 % of the link. Move to Steady once.
+            settings.congestion = "steady".into();
+            settings.congestion_v3 = true;
+        }
         if !settings.tray_v2 {
             // Closing the window keeps Bifrost running in the tray, so shared
             // folders stay reachable and transfers continue. Move once; users
@@ -202,6 +210,8 @@ impl Core {
             uploads: Mutex::new(Default::default()),
             short_codes: Mutex::new(Default::default()),
             outgoing: Mutex::new(Default::default()),
+            packs: Mutex::new(Default::default()),
+            pack_off: Default::default(),
             peers: Mutex::new(Default::default()),
             addr_hints: Mutex::new(Default::default()),
             jobs: Mutex::new(Default::default()),
@@ -304,6 +314,7 @@ impl Core {
         // One-time migration flags are never unset by a settings save.
         s.route_v2 |= old.route_v2;
         s.congestion_v2 |= old.congestion_v2;
+        s.congestion_v3 |= old.congestion_v3;
         s.autostart_v1 |= old.autostart_v1;
         s.tray_v2 |= old.tray_v2;
         self.inner.db.save_settings(&s)?;
@@ -723,7 +734,7 @@ impl Core {
             .upsert_remote(&peer_s, &hello.sender_name, inv.relay_url.as_ref().map(|u| u.to_string()).as_deref())?;
         let shares = receiver::wire_shares(&hello.shares);
         self.inner.db.set_remote_shares(&peer_s, &shares)?;
-        receiver::adopt_conn(&self.inner, peer, conn);
+        receiver::adopt_conn(&self.inner, peer, conn, hello.pack);
         self.inner.log("success", &format!("Paired with {}", hello.sender_name), None);
         self.inner.emit(CoreEvent::RemotesChanged);
         Ok(JoinResult {
@@ -961,15 +972,38 @@ impl Core {
         let dest_root = PathBuf::from(dest_dir.filter(|d| !d.trim().is_empty()).unwrap_or(settings.download_dir.clone()));
         std::fs::create_dir_all(&dest_root).map_err(|e| anyhow!("Can't use the download folder: {e}"))?;
 
+        // Folders, and several files at once, travel as one package unless
+        // the sender's version doesn't know packages yet.
+        if (items.len() > 1 || items.iter().any(|i| i.is_dir)) && receiver::supports_packs(&self.inner, id) {
+            return receiver::start_pack(&self.inner, &conn, peer_id, share_id, items.into_iter().map(|i| i.path).collect(), &dest_root).await;
+        }
+
         let (files, truncated) = self.expand_items(&conn, share_id, items).await?;
         for name in truncated {
-            self.inner.log("warning", &format!("\"{name}\" has too many files; only the first {} were queued", proto::MAX_WALK_FILES), None);
+            self.log_cut(&name);
         }
         if files.is_empty() {
             bail!("Nothing to download.");
         }
 
         queue_files(&self.inner, peer_id, share_id, files, &dest_root)
+    }
+
+    fn log_cut(&self, name: &str) {
+        pack::log_cut(&self.inner, name)
+    }
+
+    /// Tests only: `false` makes this device behave like a version without
+    /// packages, both when sending and when receiving.
+    #[doc(hidden)]
+    pub fn set_pack_support(&self, on: bool) {
+        self.inner.pack_off.store(!on, Ordering::Relaxed);
+    }
+
+    /// Tests only: forgets the lists of packages being sent, like a restart.
+    #[doc(hidden)]
+    pub fn forget_sent_packs(&self) {
+        self.inner.packs.lock().clear();
     }
 
     /// What `start_download` would queue for these items, without queuing:
@@ -1119,6 +1153,11 @@ impl Core {
     /// Restarts a transfer against the sender's current version of the file.
     pub async fn restart_job(&self, id: &str) -> Result<()> {
         let row = self.inner.db.get_job(id)?.ok_or_else(|| anyhow!("Unknown transfer."))?;
+        if row.pack.is_some() {
+            // A package has no single source version: files that changed are
+            // downloaded on their own. Carry on from the saved progress.
+            return self.resume_job(id).await;
+        }
         self.stop_runner(id, StopReason::Pause).await;
         let peer: EndpointId = row.peer_id.parse().map_err(|_| anyhow!("invalid device id"))?;
         let conn = get_conn(&self.inner, peer).await.map_err(je)?;
@@ -1146,7 +1185,7 @@ impl Core {
         self.stop_runner(id, StopReason::Cancel).await;
         self.inner.db.set_job_status(id, JobStatus::Canceled, None)?;
         if delete_partial {
-            let _ = std::fs::remove_file(&row.temp_path);
+            pack::remove_partial(&row).await;
             self.inner.db.clear_chunks(id)?;
         }
         self.inner.log(
@@ -1167,7 +1206,7 @@ impl Core {
         let row = self.inner.db.get_job(id)?.ok_or_else(|| anyhow!("Unknown transfer."))?;
         self.stop_runner(id, StopReason::Cancel).await;
         if row.status != JobStatus::Completed {
-            let _ = std::fs::remove_file(&row.temp_path);
+            pack::remove_partial(&row).await;
         }
         self.inner.db.delete_job(id)?;
         self.inner.emit(CoreEvent::JobRemoved(id.to_string()));
@@ -1203,7 +1242,7 @@ impl Core {
             .find(|g| g.peer_id == peer_s)
             .map(|g| g.device_name)
             .unwrap_or_else(|| short_peer(&peer_s));
-        format!("{} to {device}", of.path.last().cloned().unwrap_or_default())
+        format!("{} to {device}", of.shown_path().last().cloned().unwrap_or_default())
     }
 
     /// Stops sending a file to its receiver until resumed. The receiver keeps
@@ -1442,6 +1481,7 @@ pub(crate) fn queue_files(
             updated_at: now,
             completed_at: None,
             stats: Default::default(),
+            pack: None,
         };
         inner.db.insert_job(&row)?;
         total += size;
@@ -1503,8 +1543,9 @@ pub(crate) fn outgoing_list(inner: &Inner) -> Vec<OutgoingDto> {
                     .unwrap_or_else(|| short_peer(&peer_s)),
                 peer_id: peer_s,
                 share_name: shares.iter().find(|s| s.id == o.share_id).map(|s| s.name.clone()).unwrap_or_default(),
-                name: o.path.last().cloned().unwrap_or_default(),
-                path: o.path.clone(),
+                name: o.shown_path().last().cloned().unwrap_or_default(),
+                path: o.shown_path().to_vec(),
+                files: o.pack.get().map_or(0, |(_, n)| *n),
                 size,
                 sent_bytes: if status == "verified" { size } else { sent },
                 bps: if status == "sending" { o.rate.lock().1 } else { 0.0 },
@@ -1585,6 +1626,9 @@ async fn ticker(inner: Arc<Inner>) {
         tick += 1;
         if tick % 7200 == 0 && prune_history(&inner) > 0 {
             inner.emit(CoreEvent::HistoryChanged);
+        }
+        if tick % 240 == 0 {
+            pack::drop_idle(&inner);
         }
         let handles: Vec<_> = inner.jobs.lock().values().cloned().collect();
         for h in handles {

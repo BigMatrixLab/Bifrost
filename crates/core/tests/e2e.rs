@@ -134,19 +134,12 @@ async fn full_transfer_folder_and_security() {
     // Download a large file and a whole folder.
     let dest = tmp.path().join("dl");
     let started = Instant::now();
-    let ids = receiver
-        .start_download(
-            &peer,
-            &share.id,
-            vec![
-                DownloadItem { path: vec!["big.bin".into()], is_dir: false },
-                DownloadItem { path: vec!["nested".into()], is_dir: true },
-            ],
-            Some(dest.to_string_lossy().to_string()),
-        )
-        .await
-        .unwrap();
-    assert_eq!(ids.len(), 4);
+    let mut ids = Vec::new();
+    for (name, is_dir) in [("big.bin", false), ("nested", true)] {
+        let item = DownloadItem { path: vec![name.into()], is_dir };
+        ids.extend(receiver.start_download(&peer, &share.id, vec![item], Some(dest.to_string_lossy().to_string())).await.unwrap());
+    }
+    assert_eq!(ids.len(), 2, "a folder is one transfer");
     for id in &ids {
         wait_status(&receiver, id, JobStatus::Completed, 120).await;
     }
@@ -164,10 +157,10 @@ async fn full_transfer_folder_and_security() {
     assert_eq!(words_s.len(), 5);
     assert_eq!(words_s, words_r);
 
-    // History: the receiver keeps a receipt per file, and the sender gets
+    // History: the receiver keeps a receipt per transfer, and the sender gets
     // its own entry with the same fingerprint once the receipt arrives.
     let got = receiver.list_history(0).unwrap();
-    assert_eq!(got.len(), 4);
+    assert_eq!(got.len(), 2);
     let big = got.iter().find(|h| h.name == "big.bin").unwrap();
     assert_eq!(big.direction, "received");
     assert_eq!(big.size, 150 * 1024 * 1024 + 12345);
@@ -179,12 +172,12 @@ async fn full_transfer_folder_and_security() {
     let start = Instant::now();
     let sent = loop {
         let s = sender.list_history(0).unwrap();
-        if s.len() == 4 || start.elapsed() > Duration::from_secs(10) {
+        if s.len() == 2 || start.elapsed() > Duration::from_secs(10) {
             break s;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    assert_eq!(sent.len(), 4, "sender recorded every receipt");
+    assert_eq!(sent.len(), 2, "sender recorded every receipt");
     let big_s = sent.iter().find(|h| h.name == "big.bin").unwrap();
     assert_eq!(big_s.direction, "sent");
     assert_eq!(big_s.fingerprint, big.fingerprint);

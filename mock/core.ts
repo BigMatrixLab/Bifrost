@@ -10,9 +10,9 @@ let jobSeq = 0;
 const job = (o: any) => ({
   peerId: "a1b2c3d4e5", peerName: "Dhaka-Edit-Bay", shareId: "s1", remotePath: [o.displayName], destPath: "C:\\Users\\Lena\\Downloads\\Bifrost\\" + o.displayName,
   verifiedBytes: o.doneBytes, error: null, speedBps: 0, etaSecs: null, totalChunks: Math.ceil(o.size / (16 * 1024 * 1024)), verifiedChunks: Math.floor(o.doneBytes / (16 * 1024 * 1024)),
-  createdAt: now - 3600e3 - jobSeq++ * 60e3, updatedAt: now, completedAt: null, route: "direct", ...o,
+  createdAt: now - 3600e3 - jobSeq++ * 60e3, updatedAt: now, completedAt: null, route: "direct", files: 0, ...o,
 });
-/** A folder download: files of "Reel 2" queued in one go, in every state. */
+/** A folder download from an older sender: files of "Reel 2" queued in one go, in every state. */
 const REEL = now - 1500e3;
 const reel = (name: string, sizeGb: number, frac: number, status: string, extra: any = {}) =>
   job({
@@ -31,7 +31,7 @@ function notify(name: string, payload: unknown) {
 
 export const data: Record<string, any> = {
   bootstrap: {
-    settings: { deviceName: "Berlin-Studio", downloadDir: "C:\\Users\\Lena\\Downloads\\Bifrost", parallelStreams: 12, maxConcurrentJobs: 2, maxConnections: 8, downloadLimitKbps: 0, uploadLimitKbps: 0, connectionMode: "allow_relay", congestion: "cubic", chunkSizeMib: 16, lowPriority: true, notifications: true, closeToTray: true, onboarded: (window as any).__onboarded ?? true, historyRetention: "365", historyNames: true, relayUrls: "", udpPort: 41641, mapLocations: true, defaultSharePermission: "download" },
+    settings: { deviceName: "Berlin-Studio", downloadDir: "C:\\Users\\Lena\\Downloads\\Bifrost", parallelStreams: 12, maxConcurrentJobs: 2, maxConnections: 8, downloadLimitKbps: 0, uploadLimitKbps: 0, connectionMode: "allow_relay", congestion: "steady", chunkSizeMib: 16, lowPriority: true, notifications: true, closeToTray: true, onboarded: (window as any).__onboarded ?? true, historyRetention: "365", historyNames: true, relayUrls: "", udpPort: 41641, mapLocations: true, defaultSharePermission: "download" },
     network: { endpointId: "9f3c1e7a2b4d6f8091a3c5e7f9b1d3f5a7c9e1b3d5f7a9c1e3b5d7f9a1c3e5b7", endpointShort: "9f3c1e7a", online: true, relayUrl: "https://euc1-1.relay.n0.iroh-canary.iroh.link./", directAddrs: 3, udpPort: 41641, publicIp: "203.0.113.10" },
     platform: (window as any).__platform ?? "windows",
     version: "0.1.0", dataDir: "C:\\Users\\Lena\\AppData\\Roaming\\app.relayless.desktop",
@@ -63,6 +63,7 @@ export const data: Record<string, any> = {
   list_jobs: [
     job({ id: "j1", displayName: "feature-film-master-4k.mov", size: 64 * GB, doneBytes: 27.4 * GB, status: "downloading", speedBps: 11.6 * 1024 * 1024, etaSecs: 3270 }),
     // Relayed, for testing the relay look (n0's public relays cap it around 1 MB/s).
+    job({ id: "j9", displayName: "MRI + 2 more", files: 1540, size: 3.2 * GB, doneBytes: 1.9 * GB, status: "downloading", speedBps: 8.2 * 1024 * 1024, etaSecs: 162, destPath: "C:\\Users\\Lena\\Downloads\\Bifrost" }),
     job({ id: "j2", displayName: "raw-footage-day-2.zip", size: 18.2 * GB, doneBytes: 6.1 * GB, status: "downloading", route: "relay", speedBps: 0.9 * 1024 * 1024, etaSecs: 13600 }),
     job({ id: "j6", displayName: "[old]CoD - Black Ops - Cold War.zip", size: 60 * GB, doneBytes: 5.1 * GB, status: "connecting", peerName: "Office-NAS", peerId: "c0ffee1234" }),
     job({ id: "j7", displayName: "dailies-week-44.zip", size: 11.4 * GB, doneBytes: 2.2 * GB, status: "reconnecting", error: "Connection interrupted. Your progress is safe." }),
@@ -162,6 +163,7 @@ export const data: Record<string, any> = {
   data.list_history = out.sort((a, b) => b.finishedAt - a.finishedAt);
 }
 data.list_outgoing = [
+  { id: "o5", peerId: "77aa88bb99", deviceName: "Lena's laptop", shareName: "Client deliveries", name: "Contact sheets", path: ["Contact sheets"], files: 864, size: 1.1 * GB, sentBytes: 0.4 * GB, bps: 5.1 * 1024 * 1024, status: "sending", startedAt: now - 90e3, updatedAt: now, route: "direct" },
   { id: "o4", peerId: "55cc66dd77", deviceName: "Studio-iMac", shareName: "Client deliveries", name: "proxy-edit-v3.mp4", path: ["proxy-edit-v3.mp4"], size: 2.2 * GB, sentBytes: 0.7 * GB, bps: 0.8 * 1024 * 1024, status: "sending", startedAt: now - 1500e3, updatedAt: now, route: "relay" },
   { id: "o3", peerId: "99ee00ff11", deviceName: "Old tablet", shareName: "Client deliveries", name: "reference-stills.zip", path: ["reference-stills.zip"], size: 1.3 * GB, sentBytes: 0.4 * GB, bps: 0, status: "waiting", startedAt: now - 4 * 86400e3, updatedAt: now - 4 * 86400e3 },
   { id: "o1", peerId: "77aa88bb99", deviceName: "Lena's laptop", shareName: "Client deliveries", name: "scene-014-take-2.mov", path: ["scene-014-take-2.mov"], size: 6.4 * GB, sentBytes: 2.71 * GB, bps: 3.4 * 1024 * 1024, status: "sending", startedAt: now - 900e3, updatedAt: now, route: "direct" },
@@ -263,7 +265,17 @@ export async function invoke<T>(cmd: string, _args?: any): Promise<T> {
   if (cmd === "start_download") {
     const entries: any[] = data.list_remote_dir.entries;
     const at = Date.now();
-    const made = (_args?.items ?? [])
+    const picked = _args?.items ?? [];
+    if (picked.length > 1 || picked.some((it: any) => it.isDir)) {
+      // Folders, and several files at once, are one package.
+      const first = picked[0].path[picked[0].path.length - 1];
+      const name = picked.length > 1 ? `${first} + ${picked.length - 1} more` : first;
+      const pack = job({ id: `n${at}`, displayName: name, files: 240, size: 1.4 * GB, doneBytes: 0, status: "queued", createdAt: at, peerId: _args.peerId, shareId: _args.shareId });
+      data.list_jobs = [pack, ...data.list_jobs];
+      notify("job-updated", { ...pack });
+      return [pack.id] as T;
+    }
+    const made = picked
       .map((it: any) => entries.find((x) => x.name === it.path[it.path.length - 1] && !x.isDir))
       .filter(Boolean)
       .map((e: any, i: number) =>

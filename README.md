@@ -147,7 +147,7 @@ Read more in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Performance
 
-- **Throughput:** QUIC with Cubic congestion control (BBR is an experimental option) and 12 parallel streams per file (configurable up to 32), with an adaptive flow window that keeps queues short on relays. Twelve streams sustain roughly 480 Mbit/s at a 200 ms round trip. Real speed is capped by the slower connection, usually the sender's upload.
+- **Throughput:** QUIC with Bifrost's own Steady congestion control, which packet loss doesn't slow down (Cubic is an option), and 12 parallel streams per file (configurable up to 32), with an adaptive flow window that keeps queues short on relays. Twelve streams sustain roughly 480 Mbit/s at a 200 ms round trip. Real speed is capped by the slower connection, usually the sender's upload.
 - **Memory:** files are streamed in 1 MiB blocks and never loaded whole. A 1 GiB loopback transfer peaked at about 110 MB for sender and receiver combined. The Windows app process uses around 45 MB at rest.
 - **CPU:** BLAKE3 hashing and UDP segmentation offload keep the cost per byte low, and the process runs at below-normal priority so other apps stay responsive.
 - **Your bandwidth, your call:** optional upload and download limits.

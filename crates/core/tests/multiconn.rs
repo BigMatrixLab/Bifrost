@@ -313,6 +313,22 @@ async fn adds_lanes_on_a_lossy_path() {
     assert!(mc["adds"].as_u64().unwrap() >= 1);
 }
 
+/// Packet loss that isn't congestion must not slow a long path down (Cubic
+/// reaches about 0.15 MiB/s here).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn packet_loss_does_not_slow_a_long_path() {
+    set_fast();
+    let cfg = LinkCfg {
+        one_way: Duration::from_millis(115),
+        loss: 0.02,
+        bytes_per_sec: 6.25e6,
+        max_queue: Duration::from_millis(100),
+    };
+    let r = transfer(cfg, 40 * 1024 * 1024, 1).await;
+    println!("long lossy path: {:.2} MiB/s", r.mib_s);
+    assert!(r.mib_s > 1.0, "{:.2} MiB/s", r.mib_s);
+}
+
 /// With the setting at 1, no extra connection is ever opened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn one_connection_setting_is_respected() {
@@ -383,6 +399,112 @@ async fn run_for(cfg: LinkCfg, size: usize, max_connections: u32, secs: u64) -> 
     (goodput, series, summary)
 }
 
+/// Random bytes, different for every seed, so nothing in a folder compresses.
+fn make_random(path: &Path, size: usize, seed: u64) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut out = vec![0u8; size];
+    let mut h = blake3::Hasher::new();
+    h.update(&seed.to_le_bytes());
+    h.finalize_xof().fill(&mut out);
+    std::fs::write(path, out).unwrap();
+}
+
+/// Downloads `item` over the link; returns seconds until every job is done.
+async fn folder_run(cfg: LinkCfg, files: usize, size: usize, mode: &str) -> f64 {
+    let net = LossyNet::new(cfg);
+    let tmp = tempfile::tempdir().unwrap();
+    let shared = tmp.path().join("shared");
+    if mode == "single" {
+        make_random(&shared.join("one.bin"), files * size, 1);
+    } else {
+        for i in 0..files {
+            make_random(&shared.join(format!("set/{i:04}.dcm")), size, i as u64);
+        }
+    }
+    let (sender, sid) = start(&net, &tmp.path().join("s"), "Sender").await;
+    let (receiver, _) = start(&net, &tmp.path().join("r"), "Receiver").await;
+    let s2 = sender.clone();
+    let mut rx = s2.subscribe();
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(CoreEvent::AccessRequested(r)) => s2.respond_access(&r.id, true).unwrap(),
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                _ => {}
+            }
+        }
+    });
+    let share = sender.create_share(shared.to_str().unwrap(), None).unwrap();
+    receiver.add_peer_addr(EndpointAddr::from_parts(sid, [TransportAddr::Custom(addr_of(sid.as_bytes()))]));
+    let inv = sender.create_invitation(&share.id, 3600, Some(1), true, false).await.unwrap();
+    let peer = receiver.join(&inv.invite).await.unwrap().peer_id;
+    let mut s = receiver.settings();
+    s.max_concurrent_jobs = 4;
+    receiver.update_settings(s).unwrap();
+    // "files": as with a sender that doesn't know packages yet.
+    receiver.set_pack_support(mode != "files");
+    let item = if mode == "single" {
+        DownloadItem { path: vec!["one.bin".into()], is_dir: false }
+    } else {
+        DownloadItem { path: vec!["set".into()], is_dir: true }
+    };
+    let dest = tmp.path().join("dl");
+    let t = Instant::now();
+    receiver.start_download(&peer, &share.id, vec![item], Some(dest.to_string_lossy().to_string())).await.unwrap();
+    loop {
+        let l = receiver.list_jobs().unwrap();
+        if !l.is_empty() && l.iter().all(|j| j.status == JobStatus::Completed) {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(900), "did not finish");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let secs = t.elapsed().as_secs_f64();
+    if mode == "single" {
+        assert_eq!(hash(&dest.join("one.bin")), hash(&shared.join("one.bin")));
+    } else {
+        for i in 0..files {
+            let n = format!("set/{i:04}.dcm");
+            assert_eq!(hash(&dest.join(&n)), hash(&shared.join(&n)), "{n} intact");
+        }
+    }
+    receiver.shutdown().await;
+    sender.shutdown().await;
+    secs
+}
+
+/// A folder of many small files on a long path, sent file by file, as one
+/// package, and as a single file of the same size. Environment: SMALL_FILES
+/// (300), SMALL_KB (430), SMALL_MODES ("files,pack,single"), LOSSY_RTT_MS
+/// (240), LOSSY_LOSS (0), LOSSY_MBIT (100).
+///   cargo test -p bifrost-core --release --test multiconn -- --ignored --nocapture folder_long_path
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn folder_long_path() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(std::env::var("TLOG").unwrap_or("bifrost_core=warn".into()))
+        .try_init();
+    let env = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let cfg = LinkCfg {
+        one_way: Duration::from_secs_f64(env("LOSSY_RTT_MS", 240.0) / 2000.0),
+        loss: env("LOSSY_LOSS", 0.0),
+        bytes_per_sec: env("LOSSY_MBIT", 100.0) * 1e6 / 8.0,
+        max_queue: Duration::from_millis(100),
+    };
+    let (files, size) = (env("SMALL_FILES", 300.0) as usize, (env("SMALL_KB", 430.0) * 1000.0) as usize);
+    let modes = std::env::var("SMALL_MODES").unwrap_or("files,pack,single".into());
+    for mode in modes.split(',') {
+        let secs = folder_run(cfg, files, size, mode).await;
+        println!(
+            "folder_long_path mode={mode} files={files} kb={} rtt_ms={:.0} loss={} secs={secs:.1} kb_s={:.0}",
+            size / 1000,
+            cfg.one_way.as_secs_f64() * 2000.0,
+            cfg.loss,
+            (files * size) as f64 / secs / 1000.0
+        );
+    }
+}
+
 /// Goodput with 1 lane against up to N lanes on the same lossy path, using
 /// the production controller timings. Environment: LOSSY_RTT_MS (100),
 /// LOSSY_LOSS (0.01), LOSSY_MBIT (100), LOSSY_SIZE_MIB (512), LOSSY_SECS
@@ -400,6 +522,7 @@ async fn compare_lanes() {
         bytes_per_sec: env("LOSSY_MBIT", 100.0) * 1e6 / 8.0,
         max_queue: Duration::from_millis(100),
     };
+    let cfg = LinkCfg { max_queue: Duration::from_secs_f64(env("LOSSY_QUEUE_MS", 100.0) / 1000.0), ..cfg };
     let size = env("LOSSY_SIZE_MIB", 512.0) as usize * 1024 * 1024;
     let secs = env("LOSSY_SECS", 240.0) as u64;
     let lanes = std::env::var("LOSSY_LANES").unwrap_or("1,8".into());

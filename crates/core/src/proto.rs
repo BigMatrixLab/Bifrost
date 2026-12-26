@@ -116,6 +116,109 @@ pub enum Request {
     /// own, so each side can place the other on the map even over a relay.
     /// Only devices with access get an answer. Older owners drop the stream.
     Addr { ip: Option<String> },
+    /// List the given files and folders as one package (see `pack.rs`). The
+    /// owner answers `PackList` with the first page and keeps the list in
+    /// memory. Only sent to owners whose Hello said `pack`.
+    PackOpen { share: String, items: Vec<Vec<String>> },
+    /// Another page of a package's list, starting at entry `offset`. An
+    /// offset at or past the end asks only whether the owner still has it.
+    PackPage { share: String, pack: String, offset: u64 },
+    /// Hands a package's list back to an owner that no longer has it (it was
+    /// restarted). Followed on the same stream by `total` entries in frames
+    /// of `Vec<PackEntry>`. Answered with `PackReady`.
+    PackRestore { share: String, items: Vec<Vec<String>>, total: u64 },
+    /// One chunk of a package: `Response::Chunk` and then, per block, a
+    /// header (see `PackBlock`), the stored bytes and the BLAKE3 hash of the
+    /// original bytes. Offsets count original bytes.
+    PackChunk {
+        share: String,
+        pack: String,
+        chunk_size: u64,
+        index: u64,
+        from: u64,
+        have: u64,
+    },
+}
+
+/// One file or empty folder of a package.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct PackEntry {
+    /// Path inside the share.
+    #[serde(rename = "p")]
+    pub path: Vec<String>,
+    /// Which of the requested items it belongs to.
+    #[serde(rename = "i")]
+    pub item: u32,
+    #[serde(rename = "s", default)]
+    pub size: u64,
+    #[serde(rename = "m", default)]
+    pub mtime_ms: i64,
+    #[serde(rename = "d", default)]
+    pub dir: bool,
+}
+
+/// Largest package (files and empty folders over all items).
+pub const MAX_PACK_ENTRIES: usize = 250_000;
+/// A page of a package's list ends after this many path bytes or entries,
+/// which keeps it well below `MAX_FRAME`.
+const PACK_PAGE_BYTES: usize = 512 * 1024;
+const PACK_PAGE_ENTRIES: usize = 8_000;
+
+/// How many entries from `offset` go into one page (at least one).
+pub fn pack_page_len(entries: &[PackEntry], offset: usize) -> usize {
+    let mut bytes = 0;
+    let mut n = 0;
+    for e in entries.iter().skip(offset).take(PACK_PAGE_ENTRIES) {
+        bytes += e.path.iter().map(|c| c.len() + 3).sum::<usize>() + 48;
+        if n > 0 && bytes > PACK_PAGE_BYTES {
+            break;
+        }
+        n += 1;
+    }
+    n
+}
+
+/// Header of one block of a package chunk: flags, number of skipped files,
+/// stored length, then the skipped files' entry numbers (u32 each).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackBlock {
+    /// Stored as one zstd frame; otherwise the original bytes.
+    pub zstd: bool,
+    pub stored: u32,
+    /// Files in this block that could not be read as listed (changed, locked
+    /// or gone). Their bytes are zeros and they are fetched separately.
+    pub skipped: Vec<u32>,
+}
+
+pub const PACK_HEAD: usize = 9;
+
+impl PackBlock {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(PACK_HEAD + self.skipped.len() * 4);
+        b.push(self.zstd as u8);
+        b.extend((self.skipped.len() as u32).to_be_bytes());
+        b.extend(self.stored.to_be_bytes());
+        for i in &self.skipped {
+            b.extend(i.to_be_bytes());
+        }
+        b
+    }
+
+    /// Checks the fixed part for a block of `n` original bytes that touches
+    /// at most `files` files. Returns (zstd, skipped count, stored length).
+    pub fn decode_head(h: &[u8; PACK_HEAD], n: usize, files: usize) -> Result<(bool, usize, usize)> {
+        let skipped = u32::from_be_bytes([h[1], h[2], h[3], h[4]]) as usize;
+        let stored = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) as usize;
+        let ok = match h[0] {
+            0 => stored == n,
+            1 => stored > 0 && stored < n,
+            _ => false,
+        };
+        if !ok || skipped > files {
+            bail!("invalid package block");
+        }
+        Ok((h[0] == 1, skipped, stored))
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +250,9 @@ pub struct HelloResp {
     pub sender_name: String,
     pub shares: Vec<WireShare>,
     pub message: Option<String>,
+    /// This device can send folders as one package. Absent from older owners.
+    #[serde(default)]
+    pub pack: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -181,6 +287,9 @@ pub enum ErrCode {
     /// Older receivers can't parse it and treat it as a network error, which
     /// also makes them retry.
     Paused,
+    /// The owner doesn't have this package's list (any more); hand it back
+    /// with `PackRestore`. Only sent in answer to package requests.
+    PackUnknown,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -208,6 +317,20 @@ pub enum Response {
     },
     Ack,
     Addr { ip: Option<String> },
+    PackList {
+        pack: String,
+        /// Entries and bytes in the whole package.
+        total: u64,
+        size: u64,
+        entries: Vec<PackEntry>,
+        /// Names of folders cut short at `MAX_WALK_FILES`.
+        #[serde(default)]
+        cut: Vec<String>,
+        /// Some of the files or folders whose names can't be transferred.
+        #[serde(default)]
+        unusable: Vec<String>,
+    },
+    PackReady { pack: String },
     Error { code: ErrCode, message: String },
 }
 

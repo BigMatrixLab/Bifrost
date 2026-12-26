@@ -71,12 +71,19 @@ pub struct OutgoingFile {
     pub paused: AtomicBool,
     pub canceled: AtomicBool,
     pub rate: Mutex<(u64, f64)>,
+    /// For a package: its display path and number of files.
+    pub pack: std::sync::OnceLock<(Vec<String>, u64)>,
 }
 
 impl OutgoingFile {
     /// Paused or canceled by the user on this side.
     pub fn held(&self) -> bool {
         self.paused.load(Ordering::Relaxed) || self.canceled.load(Ordering::Relaxed)
+    }
+
+    /// Path to show: the package's label path, or the file's path.
+    pub fn shown_path(&self) -> &[String] {
+        self.pack.get().map_or(&self.path, |(p, _)| p)
     }
 
     pub fn progress(&self) -> u64 {
@@ -178,6 +185,10 @@ pub struct Inner {
     pub uploads: Mutex<HashMap<EndpointId, Arc<UploadStats>>>,
     pub short_codes: Mutex<HashMap<String, ShortCode>>,
     pub outgoing: Mutex<HashMap<String, Arc<OutgoingFile>>>,
+    /// Packages being sent (their file lists), per receiver and package id.
+    pub packs: Mutex<HashMap<(EndpointId, String), Arc<crate::pack::SentPack>>>,
+    /// Tests only: behave like a version without packages.
+    pub pack_off: AtomicBool,
     // receiver side
     pub download_limiter: RateLimiter,
     pub peers: Mutex<HashMap<EndpointId, Arc<PeerConn>>>,
@@ -262,6 +273,7 @@ impl Inner {
                     paused: AtomicBool::new(false),
                     canceled: AtomicBool::new(false),
                     rate: Mutex::new((0, 0.0)),
+                    pack: Default::default(),
                 })
             })
             .clone();

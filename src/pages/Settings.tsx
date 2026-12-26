@@ -238,7 +238,7 @@ export default function Settings() {
             hint="Runs Bifrost at below-normal priority. Network speed is unaffected; your other programs stay responsive."
             onChange={(v) => save({ lowPriority: v })}
           />
-          <Row label="Congestion control" hint="CUBIC gives the steadiest speed and is recommended. BBR (experimental) can help on very lossy links but sometimes stalls at a few KB/s. Matters most on the sending computer. Applies after restarting Bifrost.">
+          <Row label="Congestion control" hint="Steady keeps its speed when a long-distance connection loses packets, and is recommended. CUBIC is the older method and slows down with every loss. Only the sending computer's choice matters. Applies after restarting Bifrost.">
             <Segmented
               label="Congestion control"
               value={settings.congestion}
@@ -247,8 +247,8 @@ export default function Settings() {
                 setRestartNote(true);
               }}
               options={[
-                { value: "cubic", label: "CUBIC (recommended)" },
-                { value: "bbr", label: "BBR (experimental)" },
+                { value: "steady", label: "Steady (recommended)" },
+                { value: "cubic", label: "CUBIC" },
               ]}
             />
           </Row>

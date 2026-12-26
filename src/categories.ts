@@ -1,6 +1,6 @@
-import { Archive, File, FileText, Film, Image, Music, Package, type LucideIcon } from "lucide-react";
+import { Archive, File, FileText, Film, Folder, Image, Music, Package, type LucideIcon } from "lucide-react";
 
-export type Category = "video" | "photos" | "audio" | "documents" | "archives" | "apps" | "other";
+export type Category = "video" | "photos" | "audio" | "documents" | "archives" | "apps" | "folders" | "other";
 
 export const CATEGORIES: { id: Category; label: string; icon: LucideIcon; noun: string }[] = [
   { id: "video", label: "Video", icon: Film, noun: "Video file" },
@@ -9,6 +9,7 @@ export const CATEGORIES: { id: Category; label: string; icon: LucideIcon; noun: 
   { id: "documents", label: "Documents", icon: FileText, noun: "Document" },
   { id: "archives", label: "Archives", icon: Archive, noun: "Archive" },
   { id: "apps", label: "Apps", icon: Package, noun: "App or disk image" },
+  { id: "folders", label: "Folders", icon: Folder, noun: "Folder" },
   { id: "other", label: "Other", icon: File, noun: "File" },
 ];
 
@@ -20,6 +21,8 @@ add("audio", "wav mp3 flac aac m4a ogg opus aif aiff wma mid midi");
 add("documents", "pdf doc docx xls xlsx csv ppt pptx odt ods odp txt md rtf tex json xml html epub key pages numbers");
 add("archives", "zip 7z rar tar gz tgz bz2 xz zst lz4 cab");
 add("apps", "exe msi apk aab dmg iso img appimage deb rpm pkg vhd vhdx vmdk ova");
+// Folders downloaded as one package; the engine records them with this type.
+add("folders", "folder");
 
 export function categoryOf(ext: string): Category {
   return EXT[ext.toLowerCase()] ?? "other";

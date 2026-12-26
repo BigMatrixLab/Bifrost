@@ -1,7 +1,7 @@
 //! Endpoint setup and route inspection.
 //!
-//! Throughput tuning: BBRv3 congestion control copes far better than loss-based
-//! algorithms with long, lossy intercontinental paths. GSO/GRO segmentation
+//! Throughput tuning: the Steady congestion control (cc.rs) keeps long, lossy
+//! intercontinental paths full where loss-based algorithms collapse. GSO/GRO segmentation
 //! offload is on by default and keeps CPU per byte low.
 //!
 //! Window sizing: the QUIC stack aborts a connection if one stream's reassembly
@@ -51,10 +51,10 @@ pub fn transport_config(congestion: &str) -> QuicTransportConfig {
         .max_concurrent_uni_streams(VarInt::from_u32(0))
         .keep_alive_interval(KEEP_ALIVE)
         .max_idle_timeout(IdleTimeout::try_from(IDLE_TIMEOUT).ok());
-    cfg = if congestion != "bbr" {
-        cfg.congestion_controller_factory(Arc::new(noq_proto::congestion::CubicConfig::default()))
-    } else {
-        cfg.congestion_controller_factory(Arc::new(noq_proto::congestion::Bbr3Config::default()))
+    cfg = match congestion_name(congestion) {
+        "cubic" => cfg.congestion_controller_factory(Arc::new(noq_proto::congestion::CubicConfig::default())),
+        "bbr3" => cfg.congestion_controller_factory(Arc::new(noq_proto::congestion::Bbr3Config::default())),
+        _ => cfg.congestion_controller_factory(Arc::new(crate::cc::SteadyConfig)),
     };
     cfg.build()
 }
@@ -209,10 +209,10 @@ pub fn route_public_ip(r: &RouteInfo) -> Option<std::net::IpAddr> {
 
 /// Name of the congestion controller `transport_config` installs for a setting.
 pub fn congestion_name(setting: &str) -> &'static str {
-    if setting == "bbr" {
-        "bbr3"
-    } else {
-        "cubic"
+    match setting {
+        "bbr" => "bbr3",
+        "cubic" => "cubic",
+        _ => "steady",
     }
 }
 
@@ -376,7 +376,7 @@ mod tests {
     fn congestion_names() {
         assert_eq!(congestion_name("cubic"), "cubic");
         assert_eq!(congestion_name("bbr"), "bbr3");
-        assert_eq!(congestion_name("anything"), "cubic");
+        assert_eq!(congestion_name("anything"), "steady");
     }
 
     #[test]

@@ -18,6 +18,7 @@ use crate::diag::{self, TransferDiag};
 use crate::inner::{Inner, PendingAccess};
 use crate::invite::token_hash;
 use crate::net::route_of;
+use crate::pack;
 use crate::proto::*;
 use crate::types::{perm_can_download, perm_can_upload, AccessRequest, CoreEvent};
 use crate::upload::{self as up, is_upload_temp};
@@ -193,6 +194,48 @@ async fn handle_stream(
                 Err(r) => write_frame(&mut send, &r).await?,
             }
         }
+        Request::PackOpen { share, items } => {
+            let resp = match authorize_download(inner, peer, &share) {
+                Ok(s) => pack::open(inner, peer, &s, items).await,
+                Err(r) => r,
+            };
+            write_frame(&mut send, &resp).await?;
+        }
+        Request::PackPage { share, pack, offset } => {
+            let resp = match authorize_download(inner, peer, &share) {
+                Ok(_) => pack::page(inner, peer, &share, &pack, offset),
+                Err(r) => r,
+            };
+            write_frame(&mut send, &resp).await?;
+        }
+        Request::PackRestore { share, items, total } => {
+            let resp = match authorize_download(inner, peer, &share) {
+                Ok(_) => pack::restore(inner, peer, &share, items, total, &mut recv).await?,
+                Err(r) => {
+                    let _ = recv.stop(VarInt::from_u32(1));
+                    r
+                }
+            };
+            write_frame(&mut send, &resp).await?;
+        }
+        Request::PackChunk { share, pack: id, chunk_size, index, from, have } => {
+            let path = pack::key_path(&id);
+            let found = authorize_download(inner, peer, &share)
+                .and_then(|s| held_reply(inner, peer, &share, &path).map_or(Ok(s), Err))
+                .and_then(|s| pack::find(inner, peer, &share, &id).map(|p| (s, p)));
+            match found {
+                Ok((s, p)) => {
+                    let d = send_diag_for(inner, peer, &share, &path, p.size());
+                    d.stages.request_read.record(request_read);
+                    d.c.requests.fetch_add(1, Ordering::Relaxed);
+                    d.c.conn_streams_peak.fetch_max(in_flight.current(), Ordering::Relaxed);
+                    d.touch();
+                    chunk_diag = Some(d.clone());
+                    pack::serve_chunk(inner, peer, conn, &mut send, &s, p, chunk_size, index, from, have, &d).await?
+                }
+                Err(r) => write_frame(&mut send, &r).await?,
+            }
+        }
         Request::Addr { ip } => {
             let peer_s = peer.to_string();
             let granted = inner.db.list_grants().map(|g| g.iter().any(|g| g.peer_id == peer_s)).unwrap_or(false);
@@ -235,7 +278,7 @@ async fn handle_stream(
 }
 
 /// The refusal for a file the user paused or canceled for this receiver.
-fn held_reply(inner: &Inner, peer: EndpointId, share_id: &str, path: &[String]) -> Option<Response> {
+pub(crate) fn held_reply(inner: &Inner, peer: EndpointId, share_id: &str, path: &[String]) -> Option<Response> {
     let of = inner.outgoing.lock().get(&outgoing_key(peer, share_id, path)).cloned()?;
     if of.canceled.load(Ordering::Relaxed) {
         Some(Response::err(ErrCode::Denied, "The sender stopped sending this file."))
@@ -255,7 +298,7 @@ fn outgoing_key(peer: EndpointId, share_id: &str, path: &[String]) -> String {
 }
 
 /// Finds or starts the sender-side diagnostics for one file and receiver.
-fn send_diag_for(inner: &Arc<Inner>, peer: EndpointId, share_id: &str, path: &[String], size: u64) -> Arc<TransferDiag> {
+pub(crate) fn send_diag_for(inner: &Arc<Inner>, peer: EndpointId, share_id: &str, path: &[String], size: u64) -> Arc<TransferDiag> {
     let key = outgoing_key(peer, share_id, path);
     let stale = {
         let mut map = inner.send_diags.lock();
@@ -429,7 +472,7 @@ fn authorize(inner: &Inner, peer: EndpointId, share_id: &str) -> Result<ShareRow
 }
 
 /// Access plus download permission (folder downloads, file data).
-fn authorize_download(inner: &Inner, peer: EndpointId, share_id: &str) -> Result<ShareRow, Response> {
+pub(crate) fn authorize_download(inner: &Inner, peer: EndpointId, share_id: &str) -> Result<ShareRow, Response> {
     let (s, perm) = authorize_perm(inner, peer, share_id)?;
     if !perm_can_download(&perm) {
         return Err(Response::err(ErrCode::Denied, "The owner doesn't allow this device to download from this folder."));
@@ -493,6 +536,7 @@ async fn handle_hello(
             sender_name: sender_name.clone(),
             shares,
             message: message.map(|s| s.to_string()),
+            pack: !inner.pack_off.load(Ordering::Relaxed),
         })
     };
 
@@ -626,14 +670,19 @@ struct ReceiptIn {
 /// Only accepted for a file that exists in the share at the stated size.
 async fn record_sent(inner: &Arc<Inner>, peer: EndpointId, share: &ShareRow, r: ReceiptIn) -> Response {
     let settings = inner.settings();
-    let root = PathBuf::from(&share.root_path);
-    let comps = r.path.clone();
-    let size_ok = tokio::task::spawn_blocking(move || {
-        resolve_in_share(&root, &comps).ok().and_then(|p| std::fs::metadata(p).ok()).filter(|m| m.is_file()).map(|m| m.len())
-    })
-    .await
-    .ok()
-    .flatten();
+    let pack = pack::id_of_key(&r.path).and_then(|id| pack::find(inner, peer, &share.id, id).ok());
+    let size_ok = if let Some(p) = &pack {
+        Some(p.size())
+    } else {
+        let root = PathBuf::from(&share.root_path);
+        let comps = r.path.clone();
+        tokio::task::spawn_blocking(move || {
+            resolve_in_share(&root, &comps).ok().and_then(|p| std::fs::metadata(p).ok()).filter(|m| m.is_file()).map(|m| m.len())
+        })
+        .await
+        .ok()
+        .flatten()
+    };
     if size_ok != Some(r.size) {
         return Response::err(ErrCode::NotFound, "Not found.");
     }
@@ -643,13 +692,23 @@ async fn record_sent(inner: &Arc<Inner>, peer: EndpointId, share: &ShareRow, r: 
     of.verified.store(true, Ordering::Relaxed);
     of.last_ms.store(now_ms(), Ordering::Relaxed);
     inner.emit(CoreEvent::Outgoing(crate::outgoing_list(inner)));
-    let file_name = r.path.last().cloned().unwrap_or_default();
-    crate::notice::record(inner, "downloaded", peer, &share.name, &file_name, r.size);
+    let (name, ext, files) = match &pack {
+        Some(p) => {
+            let _ = of.pack.set((p.label_path(), p.files));
+            (p.history_name(), pack::HISTORY_EXT.to_string(), p.files)
+        }
+        None => {
+            let n = r.path.last().cloned().unwrap_or_default();
+            let ext = crate::receiver::ext_of(&n);
+            (n, ext, 1)
+        }
+    };
+    let shown = pack.as_ref().map_or(name.as_str(), |p| p.label.as_str());
+    crate::notice::record_many(inner, "downloaded", peer, &share.name, shown, r.size, files);
     if !settings.history_on() {
         return Response::Ack;
     }
     let clean = |s: &str, n: usize| -> String { s.chars().filter(|c| !c.is_control()).take(n).collect() };
-    let name = r.path.last().cloned().unwrap_or_default();
     let peer_s = peer.to_string();
     let peer_name = inner
         .db
@@ -666,7 +725,7 @@ async fn record_sent(inner: &Arc<Inner>, peer: EndpointId, share: &ShareRow, r: 
         peer_id: peer_s,
         peer_name,
         name: if settings.history_names { name.clone() } else { String::new() },
-        ext: crate::receiver::ext_of(&name),
+        ext,
         size: r.size,
         started_at: r.started_at.clamp(0, now),
         finished_at: r.finished_at.clamp(0, now),
@@ -693,15 +752,27 @@ pub fn resolve_in_share(root: &Path, comps: &[String]) -> Result<PathBuf, Respon
     validate_components(comps).map_err(|_| Response::err(ErrCode::BadRequest, "Invalid path."))?;
     let root_c = std::fs::canonicalize(root)
         .map_err(|_| Response::err(ErrCode::NotFound, "The shared folder is missing on the sender's computer."))?;
-    let mut p = root_c.clone();
+    resolve_below(&root_c, comps)
+}
+
+/// `resolve_in_share` for a share root that is already canonical.
+pub(crate) fn resolve_below(root_c: &Path, comps: &[String]) -> Result<PathBuf, Response> {
+    validate_components(comps).map_err(|_| Response::err(ErrCode::BadRequest, "Invalid path."))?;
+    let mut p = root_c.to_path_buf();
     for c in comps {
         p.push(c);
     }
     let real = std::fs::canonicalize(&p).map_err(|_| Response::err(ErrCode::NotFound, "Not found."))?;
-    if !real.starts_with(&root_c) {
+    if !real.starts_with(root_c) {
         return Err(Response::err(ErrCode::Denied, "Outside the shared folder."));
     }
     Ok(real)
+}
+
+/// Entries nobody means to share: system files, unfinished uploads and the
+/// working folders of package downloads.
+pub(crate) fn is_hidden_entry(name: &str, file: bool) -> bool {
+    (file && is_upload_temp(name)) || (!file && pack::is_work_dir(name)) || is_system_file(name)
 }
 
 /// One page of a folder. Marks what the asking device uploaded itself; with
@@ -728,7 +799,7 @@ async fn list_dir(inner: &Inner, peer: EndpointId, share: &ShareRow, perm: Strin
             }
             let Ok(meta) = e.metadata() else { continue };
             let name = e.file_name().to_string_lossy().to_string();
-            if (ft.is_file() && is_upload_temp(&name)) || is_system_file(&name) {
+            if is_hidden_entry(&name, ft.is_file()) {
                 continue;
             }
             let size = if ft.is_dir() { 0 } else { meta.len() };
@@ -767,7 +838,7 @@ async fn walk_dir(share: &ShareRow, path: &[String]) -> Response {
                     continue;
                 }
                 let name = e.file_name().to_string_lossy().to_string();
-                if (ft.is_file() && is_upload_temp(&name)) || is_system_file(&name) {
+                if is_hidden_entry(&name, ft.is_file()) {
                     continue;
                 }
                 let mut r = rel.clone();
@@ -820,7 +891,7 @@ async fn stat(share: &ShareRow, path: &[String]) -> Response {
 /// on, counting as an active stream with an unfinished chunk. The `stopped`
 /// future (from `SendStream::stopped`, created before the write) is woken by
 /// the STOP_SENDING itself.
-async fn unless_stopped<T, E: From<WriteError>>(
+pub(crate) async fn unless_stopped<T, E: From<WriteError>>(
     stopped: impl std::future::Future<Output = Result<Option<VarInt>, StoppedError>>,
     write: impl std::future::Future<Output = Result<T, E>>,
 ) -> Result<T, E> {

@@ -5,12 +5,13 @@
  * map with one cell per file, and a bar meter per batch.
  *
  * The engine queues a batch's files in one go with the same peer, share and
- * creation time, so that is what groups them.
+ * creation time, so that is what groups them. Folders normally arrive as one
+ * package, which is a single job.
  */
 import { useMemo } from "react";
 import { ArrowUpRight, FolderOpen, Files } from "lucide-react";
 import type { Job } from "./api";
-import { bytes, duration, speed, statusTone } from "./format";
+import { bytes, duration, fileCount, speed, statusTone } from "./format";
 import { useStore } from "./store";
 import { ChunkRing } from "./hud";
 import { Button, Progress } from "./ui";
@@ -40,6 +41,8 @@ export interface Batch {
 
 const needs = (n: number) => `${n} need${n === 1 ? "s" : ""} attention`;
 
+/** Files a job stands for: a package counts as all of its files. */
+const filesOf = (j: Job) => Math.max(1, j.files);
 const received = (j: Job) => (j.status === "completed" ? j.size : Math.min(j.size, j.doneBytes));
 const verifiedOf = (j: Job) => (j.status === "completed" ? j.size : Math.min(j.size, j.verifiedBytes));
 
@@ -52,6 +55,7 @@ function nameOf(jobs: Job[]): { name: string; folder: boolean } {
     while (i < common.length && i < d.length && common[i] === d[i]) i++;
     common = common.slice(0, i);
   }
+  if (jobs.length === 1 && jobs[0].files > 0) return { name: jobs[0].displayName, folder: true };
   if (common.length) return { name: common[common.length - 1], folder: true };
   return { name: jobs.length === 1 ? jobs[0].displayName : `${jobs.length} files`, folder: false };
 }
@@ -82,8 +86,8 @@ export function useBatches(): Batch[] {
         received: list.reduce((a, j) => a + received(j), 0),
         verified: list.reduce((a, j) => a + verifiedOf(j), 0),
         speed: list.reduce((a, j) => a + (j.status === "downloading" ? j.speedBps : 0), 0),
-        files: list.length,
-        filesDone: list.filter((j) => j.status === "completed").length,
+        files: list.reduce((a, j) => a + filesOf(j), 0),
+        filesDone: list.reduce((a, j) => a + (j.status === "completed" ? filesOf(j) : 0), 0),
         moving: list.filter((j) => j.status === "downloading" || j.status === "verifying").length,
         waiting: list.filter((j) => tone(j) === "warn").length,
         queued: list.filter((j) => j.status === "queued").length,
@@ -107,13 +111,13 @@ function FileMap({ jobs }: { jobs: Job[] }) {
       const p = g.reduce((a, j) => a + received(j), 0) / size;
       const tones = g.map((j) => (j.status === "completed" ? "done" : statusTone(j.status)));
       const tone = tones.includes("err") ? "err" : tones.every((t) => t === "done") ? "done" : tones.includes("ok") ? "ok" : tones.includes("warn") ? "warn" : "muted";
-      const title = g.length === 1 ? `${g[0].displayName} · ${Math.floor(p * 100)}%` : `${g.length} files · ${Math.floor(p * 100)}%`;
+      const title = g.length === 1 ? `${g[0].displayName} · ${Math.floor(p * 100)}%` : `${g.length} transfers · ${Math.floor(p * 100)}%`;
       out.push({ p, tone, title });
     }
     return out;
   }, [jobs, per]);
   return (
-    <div className="fmap" role="img" aria-label={`${jobs.length} files`}>
+    <div className="fmap" role="img" aria-label={`${jobs.length} transfers`}>
       {cells.map((c, i) => (
         <i key={i} className={`fm-${c.tone}`} title={c.title} style={{ ["--p" as string]: c.p }} />
       ))}
@@ -130,7 +134,7 @@ function BatchRow({ b }: { b: Batch }) {
       <span className="dt-batch-id">
         <span className="dt-batch-name truncate" title={b.name}>{b.name}</span>
         <span className="dt-batch-sub truncate">
-          {b.peerName} · {b.filesDone}/{b.files} files{b.attention ? ` · ${needs(b.attention)}` : ""}
+          {b.peerName} · {b.jobs.length === 1 ? fileCount(b.files) : `${b.filesDone}/${b.files} files`}{b.attention ? ` · ${needs(b.attention)}` : ""}
         </span>
       </span>
       <span className="dt-batch-bar">
@@ -146,7 +150,7 @@ function BatchRow({ b }: { b: Batch }) {
 
 /**
  * The total of every unfinished multi-file download: shown when two or more
- * files are on their way. `link` adds a key to the Transfers page.
+ * transfers are on their way. `link` adds a key to the Transfers page.
  */
 export function DownloadTotals({ link = false }: { link?: boolean }) {
   const { setPage } = useStore();
@@ -169,7 +173,7 @@ export function DownloadTotals({ link = false }: { link?: boolean }) {
       peers: new Set(batches.map((b) => b.peerName)).size,
     };
   }, [batches]);
-  if (t.files < 2) return null;
+  if (t.jobs.length < 2) return null;
 
   const left = Math.max(0, t.size - t.received);
   const eta = t.speed > 0 ? left / t.speed : null;

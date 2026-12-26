@@ -110,6 +110,8 @@ pub struct JobSnapshot {
     pub updated_at: i64,
     pub completed_at: Option<i64>,
     pub route: String,
+    /// Number of files when this is a package of folders and files, else 0.
+    pub files: u64,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -364,7 +366,7 @@ pub struct Settings {
     pub upload_limit_kbps: u64,
     /// "direct_only" or "allow_relay"
     pub connection_mode: String,
-    /// "bbr" or "cubic"; applied at next start
+    /// "steady" (cc.rs), "cubic" or "bbr"; applied at next start
     pub congestion: String,
     /// Chunk size in MiB for new transfers (8..=32)
     pub chunk_size_mib: u32,
@@ -386,6 +388,10 @@ pub struct Settings {
     /// existing installs are moved exactly once.
     #[serde(default)]
     pub congestion_v2: bool,
+    /// Set once the default moved from Cubic to Steady, which packet loss
+    /// doesn't slow down.
+    #[serde(default)]
+    pub congestion_v3: bool,
     /// The user's own relay servers (empty = n0's public relays, which are
     /// rate-limited). Applies after restarting Bifrost.
     pub relay_urls: String,
@@ -421,7 +427,7 @@ impl Default for Settings {
             download_limit_kbps: 0,
             upload_limit_kbps: 0,
             connection_mode: "allow_relay".into(),
-            congestion: "cubic".into(),
+            congestion: "steady".into(),
             chunk_size_mib: 16,
             low_priority: true,
             notifications: true,
@@ -431,6 +437,7 @@ impl Default for Settings {
             history_names: true,
             route_v2: true,
             congestion_v2: true,
+            congestion_v3: true,
             relay_urls: String::new(),
             udp_port: 0,
             map_locations: true,
@@ -450,8 +457,8 @@ impl Settings {
         if self.connection_mode != "direct_only" {
             self.connection_mode = "allow_relay".into();
         }
-        if self.congestion != "bbr" {
-            self.congestion = "cubic".into();
+        if !matches!(self.congestion.as_str(), "cubic" | "bbr") {
+            self.congestion = "steady".into();
         }
         if !matches!(self.history_retention.as_str(), "forever" | "365" | "90" | "30" | "off") {
             self.history_retention = "365".into();
@@ -513,6 +520,8 @@ pub struct OutgoingDto {
     pub updated_at: i64,
     /// "direct", "relay" or "none"
     pub route: String,
+    /// Number of files when this is a package of folders and files, else 0.
+    pub files: u64,
 }
 
 /// A file this device is uploading into someone else's shared folder.
@@ -695,14 +704,14 @@ mod tests {
     }
 
     #[test]
-    fn congestion_defaults_to_cubic_and_old_installs_migrate() {
+    fn congestion_defaults_to_steady_and_old_installs_migrate() {
         let fresh = Settings::default();
-        assert_eq!(fresh.congestion, "cubic");
-        assert!(fresh.congestion_v2);
+        assert_eq!(fresh.congestion, "steady");
+        assert!(fresh.congestion_v2 && fresh.congestion_v3);
         let old: Settings = serde_json::from_str(r#"{"congestion":"bbr","deviceName":"PC"}"#).unwrap();
-        assert!(!old.congestion_v2, "settings saved before the change must migrate");
+        assert!(!old.congestion_v2 && !old.congestion_v3, "settings saved before the change must migrate");
         let odd = Settings { congestion: "reno".into(), ..Settings::default() }.sanitized();
-        assert_eq!(odd.congestion, "cubic", "unknown values fall back to the default");
+        assert_eq!(odd.congestion, "steady", "unknown values fall back to the default");
         let bbr = Settings { congestion: "bbr".into(), ..Settings::default() }.sanitized();
         assert_eq!(bbr.congestion, "bbr", "an explicit choice after migration is kept");
     }

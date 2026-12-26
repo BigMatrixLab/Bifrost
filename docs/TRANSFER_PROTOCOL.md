@@ -43,7 +43,7 @@ Bifrost runs on [iroh](https://github.com/n0-computer/iroh), which gives QUIC (T
 | `max_concurrent_bidi_streams` | 64 | How many streams the *peer* may have open to us at once |
 | `keep_alive_interval` | 5 s | Keeps NAT bindings and relay paths alive |
 | `max_idle_timeout` | 40 s | Connection is dropped after 40 s of silence |
-| Congestion control | Cubic (default) or BBRv3 | Setting `congestion`, applied at next start. Installs that had BBR are moved to Cubic once (`congestion_v2`) |
+| Congestion control | Steady (`cc.rs`, default), Cubic or BBRv3 | Setting `congestion`, applied at next start. Existing installs are moved to Steady once (`congestion_v3`) |
 
 Why the per-stream window is small: the QUIC stack aborts a connection if one stream's reassembly buffer holds more than 1024 separate fragments. Under heavy scattered loss, a large window allows that many holes. Keeping the window below ~1024 minimum-size packets (~1 MB) makes that impossible. Throughput comes from running many streams in parallel instead.
 

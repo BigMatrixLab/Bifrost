@@ -224,7 +224,7 @@ export default function Browser() {
       const ids = await api.startDownload(browse.peerId, browse.shareId, items, dest || null);
       setConfirm(false);
       setSelected(new Set());
-      toast(`Queued ${ids.length} file(s). Track them in Transfers.`, "ok");
+      toast(ids.length === 1 ? "Download queued. Track it in Transfers." : `Queued ${ids.length} files. Track them in Transfers.`, "ok");
     } catch (e) {
       toast(errorText(e), "err");
     } finally {

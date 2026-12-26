@@ -18,7 +18,7 @@ import {
 } from "lucide-react";
 import { android, api, errorText, type Incoming, type Job, type Outgoing, type Push } from "../api";
 import { isAndroid } from "../platform";
-import { bytes, dateTime, duration, isActive, mbit, speed, statusTone } from "../format";
+import { bytes, dateTime, duration, fileCount, isActive, mbit, speed, statusTone } from "../format";
 import { useStore } from "../store";
 import { LiveFlow, useFlowActive } from "../flow";
 import { Button, Empty, HudStrip, IconButton, Modal, Progress, RouteBadge, StatusIcon, StatusPill } from "../ui";
@@ -86,6 +86,7 @@ export function JobRow({ job, compact = false }: { job: Job; compact?: boolean }
           <span className="num">
             {job.status === "completed" ? bytes(job.size) : `${bytes(job.doneBytes)} of ${bytes(job.size)}`}
           </span>
+          {job.files > 0 && <span className="num">{fileCount(job.files)}</span>}
           {job.status !== "completed" && job.size > 0 && <span className="num job-pct">{pct(job.doneBytes, job.size)}</span>}
           {job.status === "downloading" && <span className="num">{speed(job.speedBps)}</span>}
           {job.status === "downloading" && job.etaSecs != null && <span className="num">{duration(job.etaSecs)} left</span>}
@@ -105,7 +106,7 @@ export function JobRow({ job, compact = false }: { job: Job; compact?: boolean }
             {job.status === "paused" ? <Play size={16} /> : <RotateCcw size={16} />}
           </IconButton>
         )}
-        {job.status === "completed" && (
+        {job.status === "completed" && !(isAndroid() && job.files > 0) && (
           <IconButton
             label={isAndroid() ? "Open" : "Show in folder"}
             onClick={() => run(() => (isAndroid() ? android.openFile(job.destPath) : api.revealPath(job.destPath)))}
@@ -305,6 +306,7 @@ export function SendRow({ o, compact = false }: { o: Outgoing; compact?: boolean
             {o.status === "waiting" ? `Waiting for ${o.deviceName}` : SEND_TEXT[o.status]}
           </span>
           <span className="num">{done ? bytes(o.size) : `${bytes(o.sentBytes)} of ${bytes(o.size)}`}</span>
+          {o.files > 0 && <span className="num">{fileCount(o.files)}</span>}
           {!done && <span className="num job-pct">{pct(o.sentBytes, o.size)}</span>}
           {o.status === "sending" && o.bps > 1 && <span className="num">{speed(o.bps)}</span>}
           {o.status === "sending" && o.route === "relay" && <RelayedPill />}
@@ -341,7 +343,7 @@ export function SendRow({ o, compact = false }: { o: Outgoing; compact?: boolean
       )}
       {confirm && (
         <Modal
-          title="Stop sending this file?"
+          title={o.files > 0 ? "Stop sending these files?" : "Stop sending this file?"}
           width={760}
           fit
           onClose={() => setConfirm(false)}

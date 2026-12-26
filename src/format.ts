@@ -142,3 +142,8 @@ export const ACTIVE: JobStatus[] = [
 export function isActive(s: JobStatus) {
   return ACTIVE.includes(s);
 }
+
+/** "1 file", "1,540 files". */
+export function fileCount(n: number) {
+  return `${n.toLocaleString()} file${n === 1 ? "" : "s"}`;
+}

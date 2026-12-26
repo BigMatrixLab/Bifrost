@@ -45,7 +45,8 @@ function sum(list: HistoryEntry[], dir?: "received" | "sent") {
 }
 
 function fileLabel(e: HistoryEntry) {
-  return e.name || categoryInfo(categoryOf(e.ext)).noun + (e.ext ? ` (.${e.ext})` : "");
+  const c = categoryOf(e.ext);
+  return e.name || categoryInfo(c).noun + (e.ext && c !== "folders" ? ` (.${e.ext})` : "");
 }
 
 export function fmtDay(ms: number, opts: Intl.DateTimeFormatOptions = { weekday: "short", month: "short", day: "numeric" }) {

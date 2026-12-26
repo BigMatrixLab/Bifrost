@@ -27,12 +27,17 @@
 //!   keeps its window). When the window is the limit, the rate follows the
 //!   window and the target exceeds it, so the window grows by about
 //!   `(base + QUEUE_TARGET) / rtt` per step until the queue appears.
+//! - With packet loss, bytes behind a hole wait for the resend before they
+//!   free the window, so one delivery-rate x RTT is not enough. Without a
+//!   queue the window therefore keeps growing by `GROWTH` per step up to
+//!   `LOSS_ROOM` round trips of data.
 //! - A drain probe re-measures the base RTT: the window drops to ~50 ms of
 //!   data until the RTT stops falling (at least 4 base RTTs, at most 8 s).
 //!   It runs after 30 s of continuous queueing, and at most every 60 s while
 //!   data flows (in case the first RTT sample already included a queue). A
 //!   real path change can raise the base this way, and a stale value can't
-//!   inflate the queue. On a healthy path a probe costs about 1 % of
+//!   inflate the queue. A probe that finds no hidden queue puts the window
+//!   back as it was. On a healthy path a probe costs about 1 % of
 //!   throughput.
 //! - A path change (relay to direct, new address) resets the estimates.
 
@@ -54,6 +59,11 @@ const PROBE_SETTLE: Duration = Duration::from_millis(600);
 pub const INITIAL_WINDOW: u64 = 4 * 1024 * 1024;
 /// Largest window (the previous static connection window).
 pub const MAX_WINDOW: u64 = crate::net::CONN_WINDOW as u64;
+/// Growth per step without a queue, and how far it goes (see above).
+const GROWTH: f64 = 1.05;
+const LOSS_ROOM: f64 = 3.0;
+/// A probe that lowers the RTT by less than this found no hidden queue.
+const NO_QUEUE: f64 = 0.85;
 const RATE_SPAN: Duration = Duration::from_secs(1);
 const RATE_MAX_SPAN: Duration = Duration::from_secs(2);
 /// Probe after this long with a queue above the target.
@@ -104,6 +114,8 @@ struct Probe {
     improved: Instant,
     low: Duration,
     min_duration: Duration,
+    /// RTT and window when the probe began.
+    before: (Duration, u64),
 }
 
 impl FlowController {
@@ -197,6 +209,13 @@ impl FlowController {
             self.queued_since = None;
             // Re-baseline: may go up (real path change) or down.
             self.base = Some(p.low);
+            let (rtt, window) = p.before;
+            if p.low.as_secs_f64() >= rtt.as_secs_f64() * NO_QUEUE && rtt <= p.low + QUEUE_TARGET {
+                // The rates measured during the probe say nothing about the path.
+                self.rates.clear();
+                self.rx.clear();
+                return self.set(window);
+            }
         }
         let base = self.base?;
         self.snap.base_rtt_ms = Some(ms(base));
@@ -222,12 +241,20 @@ impl FlowController {
                 improved: now,
                 low: srtt,
                 min_duration: (base * 4).max(Duration::from_millis(400)),
+                before: (srtt, self.window),
             });
             self.snap.probes += 1;
             return self.set(probe_window);
         }
 
-        let new = if queued { target } else { target.max(self.window) };
+        let new = if queued {
+            target
+        } else if self.window as f64 <= r_max * srtt.as_secs_f64() * LOSS_ROOM {
+            // At least 1/16, the smallest change that is applied.
+            target.max((self.window as f64 * GROWTH) as u64).max(self.window + self.window / 16)
+        } else {
+            target.max(self.window)
+        };
         let new = new.clamp(MIN_WINDOW, MAX_WINDOW);
         // Ignore changes under 1/16 of the window to avoid churn.
         let diff = new.abs_diff(self.window);

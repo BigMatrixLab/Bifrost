@@ -8,6 +8,7 @@ use anyhow::Result;
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::proto::PackEntry;
 use crate::types::{ActivityDto, HistoryDto, JobStatus, Settings};
 use crate::util::now_ms;
 
@@ -103,7 +104,38 @@ pub struct JobRow {
     pub updated_at: i64,
     pub completed_at: Option<i64>,
     pub stats: JobStats,
+    /// Set when this job is a package of folders and files (see `pack.rs`).
+    /// `temp_path` is then its working folder and `remote_path` a label path.
+    pub pack: Option<PackJob>,
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackJob {
+    pub id: String,
+    /// The folders and files that were selected, as paths in the share.
+    pub items: Vec<Vec<String>>,
+    /// Number of files (without empty folders).
+    pub files: u64,
+    /// Number of list entries (files and empty folders).
+    pub entries: u64,
+}
+
+/// One entry of a package job's list.
+#[derive(Clone, Debug)]
+pub struct PackFileRow {
+    pub idx: u32,
+    pub entry: PackEntry,
+    pub state: u8,
+    /// Final path, once the finished package is being moved into place.
+    pub dest: Option<String>,
+}
+
+/// `PackFileRow::state`: arrives with the package.
+pub const PACK_OK: u8 = 0;
+/// Could not be read as listed; downloaded separately at the end.
+pub const PACK_SKIPPED: u8 = 1;
+/// The separate download was queued.
+pub const PACK_REQUEUED: u8 = 2;
 
 /// Per-job route and timing counters, kept for the privacy receipt.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -239,6 +271,19 @@ CREATE TABLE IF NOT EXISTS sync_seen(
   PRIMARY KEY(peer_id, share_id, path)) WITHOUT ROWID;
 "#;
 
+/// Package downloads: one job for a selection of folders and files, and the
+/// list of what is in it (the order defines the package's byte offsets).
+const SCHEMA_V8: &str = r#"
+ALTER TABLE jobs ADD COLUMN pack_id TEXT;
+ALTER TABLE jobs ADD COLUMN pack_items TEXT;
+ALTER TABLE jobs ADD COLUMN pack_file_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN pack_entry_count INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS pack_files(
+  job_id TEXT NOT NULL, idx INTEGER NOT NULL, path TEXT NOT NULL, item INTEGER NOT NULL,
+  size INTEGER NOT NULL, mtime_ms INTEGER NOT NULL, is_dir INTEGER NOT NULL,
+  state INTEGER NOT NULL DEFAULT 0, dest TEXT, PRIMARY KEY(job_id, idx)) WITHOUT ROWID;
+"#;
+
 /// An upload from this device into another device's share.
 #[derive(Clone, Debug)]
 pub struct PushRow {
@@ -323,6 +368,10 @@ impl Db {
         if version < 7 {
             conn.execute_batch(SCHEMA_V7)?;
             conn.pragma_update(None, "user_version", 7)?;
+        }
+        if version < 8 {
+            conn.execute_batch(SCHEMA_V8)?;
+            conn.pragma_update(None, "user_version", 8)?;
         }
         Ok(Db { conn: Mutex::new(conn) })
     }
@@ -862,11 +911,107 @@ impl Db {
     // ---------------------------------------------------------------- jobs
 
     pub fn insert_job(&self, j: &JobRow) -> Result<()> {
-        self.conn.lock().execute(
+        Self::insert_job_in(&self.conn.lock(), j)
+    }
+
+    /// Adds a package job together with its list.
+    pub fn insert_pack_job(&self, j: &JobRow, entries: &[PackEntry]) -> Result<()> {
+        let mut c = self.conn.lock();
+        let tx = c.transaction()?;
+        Self::insert_job_in(&tx, j)?;
+        {
+            let mut st = tx.prepare(
+                "INSERT INTO pack_files(job_id,idx,path,item,size,mtime_ms,is_dir) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            )?;
+            for (i, e) in entries.iter().enumerate() {
+                st.execute(params![
+                    j.id,
+                    i as i64,
+                    serde_json::to_string(&e.path)?,
+                    e.item,
+                    e.size as i64,
+                    e.mtime_ms,
+                    e.dir
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A package job's list, in package order.
+    pub fn pack_files(&self, job_id: &str) -> Result<Vec<PackFileRow>> {
+        let c = self.conn.lock();
+        let mut st = c.prepare(
+            "SELECT idx,path,item,size,mtime_ms,is_dir,state,dest FROM pack_files WHERE job_id=?1 ORDER BY idx",
+        )?;
+        let rows = st
+            .query_map(params![job_id], |r| {
+                let path: String = r.get(1)?;
+                Ok(PackFileRow {
+                    idx: r.get(0)?,
+                    entry: PackEntry {
+                        path: serde_json::from_str(&path).unwrap_or_default(),
+                        item: r.get(2)?,
+                        size: r.get::<_, i64>(3)? as u64,
+                        mtime_ms: r.get(4)?,
+                        dir: r.get(5)?,
+                    },
+                    state: r.get(6)?,
+                    dest: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_pack_state(&self, job_id: &str, idxs: &[u32], state: u8) -> Result<()> {
+        let mut c = self.conn.lock();
+        let tx = c.transaction()?;
+        {
+            let mut st = tx.prepare("UPDATE pack_files SET state=?3 WHERE job_id=?1 AND idx=?2")?;
+            for i in idxs {
+                st.execute(params![job_id, i, state])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Saves where files of a finished package go.
+    pub fn set_pack_dests(&self, job_id: &str, dests: &[(u32, String)]) -> Result<()> {
+        let mut c = self.conn.lock();
+        let tx = c.transaction()?;
+        {
+            let mut st = tx.prepare("UPDATE pack_files SET dest=?3 WHERE job_id=?1 AND idx=?2")?;
+            for (i, d) in dests {
+                st.execute(params![job_id, i, d])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// True once a package was fully checked and is being moved into place.
+    pub fn pack_planned(&self, job_id: &str) -> Result<bool> {
+        Ok(self.conn.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM pack_files WHERE job_id=?1 AND dest IS NOT NULL)",
+            params![job_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn delete_pack_files(&self, job_id: &str) -> Result<()> {
+        self.conn.lock().execute("DELETE FROM pack_files WHERE job_id=?1", params![job_id])?;
+        Ok(())
+    }
+
+    fn insert_job_in(c: &Connection, j: &JobRow) -> Result<()> {
+        c.execute(
             "INSERT INTO jobs(id,peer_id,share_id,remote_path,display_name,size,mtime_ms,chunk_size,total_chunks,
               dest_path,temp_path,verified_bytes,status,error,created_at,updated_at,completed_at,
-              direct_bytes,relay_bytes,active_ms,peak_bps)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+              direct_bytes,relay_bytes,active_ms,peak_bps,pack_id,pack_items,pack_file_count,pack_entry_count)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
             params![
                 j.id,
                 j.peer_id,
@@ -888,7 +1033,11 @@ impl Db {
                 j.stats.direct_bytes as i64,
                 j.stats.relay_bytes as i64,
                 j.stats.active_ms as i64,
-                j.stats.peak_bps
+                j.stats.peak_bps,
+                j.pack.as_ref().map(|p| p.id.clone()),
+                j.pack.as_ref().map(|p| serde_json::to_string(&p.items)).transpose()?,
+                j.pack.as_ref().map_or(0, |p| p.files as i64),
+                j.pack.as_ref().map_or(0, |p| p.entries as i64)
             ],
         )?;
         Ok(())
@@ -921,12 +1070,21 @@ impl Db {
                 active_ms: r.get::<_, i64>(19)? as u64,
                 peak_bps: r.get(20)?,
             },
+            pack: match r.get::<_, Option<String>>(21)? {
+                Some(id) => Some(PackJob {
+                    id,
+                    items: serde_json::from_str(&r.get::<_, Option<String>>(22)?.unwrap_or_default()).unwrap_or_default(),
+                    files: r.get::<_, i64>(23)? as u64,
+                    entries: r.get::<_, i64>(24)? as u64,
+                }),
+                None => None,
+            },
         })
     }
 
     const JOB_COLS: &'static str = "id,peer_id,share_id,remote_path,display_name,size,mtime_ms,chunk_size,total_chunks,
         dest_path,temp_path,verified_bytes,status,error,created_at,updated_at,completed_at,
-        direct_bytes,relay_bytes,active_ms,peak_bps";
+        direct_bytes,relay_bytes,active_ms,peak_bps,pack_id,pack_items,pack_file_count,pack_entry_count";
 
     pub fn get_job(&self, id: &str) -> Result<Option<JobRow>> {
         let c = self.conn.lock();
@@ -986,6 +1144,7 @@ impl Db {
         let mut c = self.conn.lock();
         let tx = c.transaction()?;
         tx.execute("DELETE FROM jobs WHERE id=?1", params![id])?;
+        tx.execute("DELETE FROM pack_files WHERE job_id=?1", params![id])?;
         tx.execute("DELETE FROM chunks WHERE job_id=?1", params![id])?;
         tx.execute("DELETE FROM partials WHERE job_id=?1", params![id])?;
         tx.commit()?;
@@ -1186,6 +1345,7 @@ impl Db {
         tx.execute("DELETE FROM chunks WHERE job_id=?1", params![job_id])?;
         tx.execute("DELETE FROM partials WHERE job_id=?1", params![job_id])?;
         tx.execute("UPDATE jobs SET verified_bytes=0 WHERE id=?1", params![job_id])?;
+        tx.execute("UPDATE pack_files SET state=0, dest=NULL WHERE job_id=?1", params![job_id])?;
         tx.commit()?;
         Ok(())
     }
@@ -1269,6 +1429,11 @@ mod tests {
                  UPDATE shares SET permission='upload' WHERE id='s2';
                  ALTER TABLE grants DROP COLUMN permission;
                  ALTER TABLE invitations DROP COLUMN permission;
+                 DROP TABLE pack_files;
+                 ALTER TABLE jobs DROP COLUMN pack_id;
+                 ALTER TABLE jobs DROP COLUMN pack_items;
+                 ALTER TABLE jobs DROP COLUMN pack_file_count;
+                 ALTER TABLE jobs DROP COLUMN pack_entry_count;
                  PRAGMA user_version=6;",
             )
             .unwrap();

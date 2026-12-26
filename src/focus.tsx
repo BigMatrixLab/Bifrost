@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { api, errorText, type Job } from "./api";
-import { isActive, bytes, duration, speed, statusTone, STATUS_TEXT } from "./format";
+import { isActive, bytes, duration, fileCount, speed, statusTone, STATUS_TEXT } from "./format";
 import { useStore } from "./store";
 import { Button } from "./ui";
 import { ChunkRing, LinkLine } from "./hud";
@@ -192,7 +192,7 @@ export function FocusTransfer({
           <div className="focus-facts">
             <span className="lab focus-status">{head}</span>
             <span className="focus-name selectable" title={job.remotePath.join(" / ")}>{job.displayName}</span>
-            <span className="focus-path num faint truncate">{job.remotePath.slice(0, -1).join(" / ") || "Shared folder root"}</span>
+            <span className="focus-path num faint truncate">{job.files > 0 && `${fileCount(job.files)} · `}{job.remotePath.slice(0, -1).join(" / ") || "Shared folder root"}</span>
             {attention && job.error && <span className="focus-err small">{job.error}</span>}
             <dl className="focus-kv">
               <div>

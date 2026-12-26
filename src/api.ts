@@ -42,6 +42,8 @@ export interface Job {
   updatedAt: number;
   completedAt: number | null;
   route: string;
+  /** Number of files when this is a package (folders, or several files at once), else 0. */
+  files: number;
 }
 
 export interface Invitation {
@@ -303,6 +305,8 @@ export interface Outgoing {
   startedAt: number;
   updatedAt: number;
   route: string;
+  /** Number of files when this is a package (folders, or several files at once), else 0. */
+  files: number;
 }
 
 export interface Settings {
@@ -315,7 +319,7 @@ export interface Settings {
   downloadLimitKbps: number;
   uploadLimitKbps: number;
   connectionMode: "direct_only" | "allow_relay";
-  congestion: "bbr" | "cubic";
+  congestion: "steady" | "cubic" | "bbr";
   chunkSizeMib: number;
   lowPriority: boolean;
   notifications: boolean;

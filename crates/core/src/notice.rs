@@ -29,6 +29,11 @@ pub struct Pending {
 
 /// Counts one finished file. `kind` is "downloaded" or "uploaded".
 pub fn record(inner: &Inner, kind: &'static str, peer: EndpointId, share_name: &str, name: &str, bytes: u64) {
+    record_many(inner, kind, peer, share_name, name, bytes, 1)
+}
+
+/// Counts a finished package of `files` files.
+pub fn record_many(inner: &Inner, kind: &'static str, peer: EndpointId, share_name: &str, name: &str, bytes: u64, files: u64) {
     let key = format!("{kind}|{peer}|{share_name}");
     let now = Instant::now();
     let mut map = inner.peer_notices.lock();
@@ -42,7 +47,7 @@ pub fn record(inner: &Inner, kind: &'static str, peer: EndpointId, share_name: &
         first_at: now,
         last_at: now,
     });
-    p.files += 1;
+    p.files = p.files.saturating_add(files.min(u32::MAX as u64) as u32);
     p.bytes += bytes;
     p.last_at = now;
 }

@@ -11,12 +11,15 @@
 //! or reboot, every chunk resumes from its last saved block.
 //! When every chunk is present the whole file is re-read and re-verified
 //! before it is renamed to its final name.
+//!
+//! A package of folders (see `pack.rs`) runs through the same engine: it is
+//! one job whose blocks land in many files instead of one (`Store`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,16 +30,17 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::db::{HistoryRow, JobRow, JobStats};
+use crate::db::{HistoryRow, JobRow, JobStats, PackFileRow, PackJob, PACK_REQUEUED, PACK_SKIPPED};
 use crate::diag;
 use crate::inner::Inner;
 use crate::mmc;
 use crate::net::route_of;
+use crate::pack::{self, PackStore, ReadBack};
 use crate::proto::*;
 use crate::types::{CoreEvent, JobSnapshot, JobStatus, PeerStatus, RouteInfo};
 use crate::util::{
-    available_space, backoff, human_bytes, now_ms, read_exact_at, short_peer, unique_path,
-    write_all_at,
+    available_space, backoff, count_files, human_bytes, now_ms, random_id, read_exact_at, sanitize_filename, short_peer,
+    unique_path, write_all_at,
 };
 
 const BLOCK: usize = crate::proto::BLOCK as usize;
@@ -139,13 +143,13 @@ fn remote_err(code: ErrCode, message: String) -> JobError {
         ErrCode::SourceChanged => JobError::SourceChanged,
         ErrCode::RelayBlocked => JobError::RelayBlocked,
         ErrCode::InUse => JobError::Busy(message),
-        ErrCode::Io => JobError::Busy(message),
+        ErrCode::Io | ErrCode::PackUnknown => JobError::Busy(message),
         ErrCode::Paused => JobError::SenderPaused(message),
         ErrCode::BadRequest => JobError::Fatal(message),
     }
 }
 
-fn disk_err(e: io::Error, what: &str) -> JobError {
+pub(crate) fn disk_err(e: io::Error, what: &str) -> JobError {
     let raw = e.raw_os_error();
     // ERROR_DISK_FULL (112), ERROR_HANDLE_DISK_FULL (39), ENOSPC (28)
     if matches!(raw, Some(112) | Some(39)) || (cfg!(unix) && raw == Some(28)) || e.kind() == io::ErrorKind::StorageFull {
@@ -174,6 +178,8 @@ pub struct PeerConn {
     pub flow: Mutex<crate::flow::FlowSnapshot>,
     /// Connections ("lanes") used for chunk streams; see `mmc.rs`.
     pub pool: mmc::Pool,
+    /// The sender can send packages (from its last Hello).
+    pub pack: AtomicBool,
 }
 
 impl PeerConn {
@@ -181,6 +187,7 @@ impl PeerConn {
         PeerConn {
             conn: tokio::sync::Mutex::new(None),
             pool: mmc::Pool::default(),
+            pack: AtomicBool::new(false),
             streams: diag::Gauge::new(),
             rx_bytes: AtomicU64::new(0),
             flow: Mutex::new(Default::default()),
@@ -199,6 +206,11 @@ impl PeerConn {
 
 pub fn peer_conn(inner: &Inner, id: EndpointId) -> Arc<PeerConn> {
     inner.peers.lock().entry(id).or_insert_with(|| Arc::new(PeerConn::new(id))).clone()
+}
+
+/// Whether folders can come from this sender as packages.
+pub fn supports_packs(inner: &Inner, id: EndpointId) -> bool {
+    peer_conn(inner, id).pack.load(Ordering::Relaxed) && !inner.pack_off.load(Ordering::Relaxed)
 }
 
 fn set_peer_state(inner: &Inner, pc: &PeerConn, state: &str, message: Option<String>) {
@@ -495,13 +507,15 @@ async fn get_conn_traced(inner: &Arc<Inner>, peer: EndpointId, d: Option<&diag::
     let _ = inner.db.upsert_remote(&peer_s, &hello.sender_name, None);
     let _ = inner.db.set_remote_shares(&peer_s, &wire_shares(&hello.shares));
     inner.emit(CoreEvent::RemotesChanged);
+    pc.pack.store(hello.pack, Ordering::Relaxed);
     install_conn(inner, &pc, &conn);
     *guard = Some(conn.clone());
     Ok(conn)
 }
 
-pub fn adopt_conn(inner: &Arc<Inner>, peer: EndpointId, conn: Connection) {
+pub fn adopt_conn(inner: &Arc<Inner>, peer: EndpointId, conn: Connection, pack: bool) {
     let pc = peer_conn(inner, peer);
+    pc.pack.store(pack, Ordering::Relaxed);
     if let Ok(mut g) = pc.conn.try_lock() {
         *g = Some(conn.clone());
     }
@@ -557,17 +571,269 @@ pub async fn hello(
 
 /// One request, one JSON response.
 pub async fn request(conn: &Connection, req: &Request) -> Result<Response, JobError> {
+    match request_raw(conn, req).await? {
+        Response::Error { code, message } => Err(remote_err(code, message)),
+        r => Ok(r),
+    }
+}
+
+/// `request`, with the sender's refusal returned as it is.
+async fn request_raw(conn: &Connection, req: &Request) -> Result<Response, JobError> {
     let (mut send, mut recv) = conn.open_bi().await.map_err(net)?;
     write_frame(&mut send, req).await.map_err(net)?;
     send.finish().map_err(net)?;
-    let resp: Response = tokio::time::timeout(READ_TIMEOUT, read_frame(&mut recv))
+    tokio::time::timeout(READ_TIMEOUT, read_frame(&mut recv))
+        .await
+        .map_err(|_| JobError::Network("The sender stopped responding.".into()))?
+        .map_err(net)
+}
+
+// ====================================================================== packages
+
+/// Asks the sender to list the items as one package and starts its download.
+pub async fn start_pack(
+    inner: &Arc<Inner>,
+    conn: &Connection,
+    peer_id: &str,
+    share: &str,
+    mut items: Vec<Vec<String>>,
+    dest_root: &Path,
+) -> anyhow::Result<Vec<String>> {
+    use anyhow::{anyhow, bail};
+    items.retain(|i| !i.is_empty());
+    if items.is_empty() {
+        bail!("Nothing to download.");
+    }
+    let err = |e: JobError| anyhow!("{e}");
+    let mut req = Request::PackOpen { share: share.into(), items: items.clone() };
+    let mut entries: Vec<PackEntry> = Vec::new();
+    let mut bytes = 0usize;
+    let (id, size) = loop {
+        let resp = request(conn, &req).await.map_err(err)?;
+        let Response::PackList { pack, total, size, entries: part, cut, unusable } = resp else { bail!("Unexpected reply.") };
+        for name in cut {
+            pack::log_cut(inner, &name);
+        }
+        if !unusable.is_empty() {
+            let names: Vec<String> = unusable.iter().map(|n| n.chars().filter(|c| !c.is_control()).take(80).collect()).collect();
+            inner.log("warning", &format!("Left out, because they can't be read or their names can't be transferred: {}", names.join(", ")), None);
+        }
+        bytes += part.iter().flat_map(|e| &e.path).map(|c| c.len()).sum::<usize>();
+        let last = part.is_empty();
+        entries.extend(part);
+        if total > MAX_PACK_ENTRIES as u64 || entries.len() as u64 > total || bytes > pack::MAX_PATH_BYTES {
+            bail!("The sender's list is too large.");
+        }
+        if entries.len() as u64 == total {
+            break (pack, size);
+        }
+        if last {
+            bail!("Unexpected reply.");
+        }
+        req = Request::PackPage { share: share.into(), pack, offset: entries.len() as u64 };
+    };
+    if entries.is_empty() {
+        bail!("Nothing to download.");
+    }
+    // Nothing from the list is used before it was checked here.
+    let layout = pack::check_list(&items, &entries)?;
+    if layout.size != size || pack::pack_id(share, &items, &entries) != id {
+        bail!("The sender's list is invalid.");
+    }
+
+    let job_id = random_id();
+    let label = pack::label(&items);
+    let files = entries.iter().filter(|e| !e.dir).count() as u64;
+    let dest = if items.len() == 1 { dest_root.join(sanitize_filename(&label)) } else { dest_root.to_path_buf() };
+    let now = now_ms();
+    let row = JobRow {
+        temp_path: dest_root.join(pack::work_dir_name(&job_id)).to_string_lossy().to_string(),
+        id: job_id.clone(),
+        peer_id: peer_id.to_string(),
+        share_id: share.to_string(),
+        display_name: label.clone(),
+        remote_path: pack::label_path(&items),
+        size,
+        mtime_ms: 0,
+        chunk_size: pack::PACK_CHUNK,
+        total_chunks: size.div_ceil(pack::PACK_CHUNK),
+        dest_path: dest.to_string_lossy().to_string(),
+        verified_bytes: 0,
+        status: JobStatus::Queued,
+        error: None,
+        created_at: now,
+        updated_at: now,
+        completed_at: None,
+        stats: Default::default(),
+        pack: Some(PackJob { id, items, files, entries: entries.len() as u64 }),
+    };
+    let db = inner.clone();
+    tokio::task::spawn_blocking(move || db.db.insert_pack_job(&row, &entries)).await??;
+    let peer_name = inner.db.get_remote(peer_id)?.map(|r| r.name).unwrap_or_default();
+    inner.log("info", &format!("Queued {label} ({}, {}) from {peer_name}", count_files(files), human_bytes(size)), Some(&job_id));
+    spawn_job(inner, &job_id);
+    Ok(vec![job_id])
+}
+
+/// Makes sure the sender still has the package's list, handing it back when
+/// the sender was restarted.
+async fn check_pack(inner: &Arc<Inner>, conn: &Connection, peer: EndpointId, row: &JobRow, p: &PackJob) -> Result<(), JobError> {
+    if !supports_packs(inner, peer) {
+        return Err(JobError::Denied(
+            "The sender's version of Bifrost can't continue this folder download. Update Bifrost on their computer, then resume.".into(),
+        ));
+    }
+    let ask = Request::PackPage { share: row.share_id.clone(), pack: p.id.clone(), offset: p.entries };
+    match request_raw(conn, &ask).await? {
+        Response::PackList { .. } => return Ok(()),
+        Response::Error { code: ErrCode::PackUnknown, .. } => {}
+        Response::Error { code, message } => return Err(remote_err(code, message)),
+        _ => return Err(JobError::Network("Unexpected reply.".into())),
+    }
+    let (db, id) = (inner.clone(), row.id.clone());
+    let entries: Vec<PackEntry> = tokio::task::spawn_blocking(move || db.db.pack_files(&id))
+        .await
+        .map_err(|e| JobError::Fatal(e.to_string()))?
+        .map_err(|e| JobError::Fatal(e.to_string()))?
+        .into_iter()
+        .map(|f| f.entry)
+        .collect();
+    let (mut send, mut recv) = conn.open_bi().await.map_err(net)?;
+    let req = Request::PackRestore { share: row.share_id.clone(), items: p.items.clone(), total: entries.len() as u64 };
+    write_frame(&mut send, &req).await.map_err(net)?;
+    let mut at = 0;
+    while at < entries.len() {
+        let n = pack_page_len(&entries, at);
+        write_frame(&mut send, &entries[at..at + n].to_vec()).await.map_err(net)?;
+        at += n;
+    }
+    send.finish().map_err(net)?;
+    let resp: Response = tokio::time::timeout(READ_TIMEOUT * 3, read_frame(&mut recv))
         .await
         .map_err(|_| JobError::Network("The sender stopped responding.".into()))?
         .map_err(net)?;
-    if let Response::Error { code, message } = resp {
-        return Err(remote_err(code, message));
+    match resp {
+        Response::PackReady { pack } if pack == p.id => Ok(()),
+        Response::Error { code, message } => Err(remote_err(code, message)),
+        _ => Err(JobError::Fatal("The sender couldn't continue this folder download. Start it again.".into())),
     }
-    Ok(resp)
+}
+
+/// Queues files that didn't make it into the package (changed, locked or
+/// deleted meanwhile) as downloads of their own, in the version the sender
+/// has now. Whatever goes wrong with one is then shown under its name.
+async fn requeue_skipped(inner: &Arc<Inner>, h: &JobHandle, row: &JobRow, files: Vec<PackFileRow>) -> Result<(), JobError> {
+    let fatal = |e: anyhow::Error| JobError::Fatal(e.to_string());
+    let Some(p) = &row.pack else { return Ok(()) };
+    let peer: EndpointId = row.peer_id.parse().map_err(|_| JobError::Fatal("Invalid sender id.".into()))?;
+    // Already queued before a crash?
+    let queued: HashSet<Vec<String>> = inner
+        .db
+        .list_jobs()
+        .map_err(fatal)?
+        .into_iter()
+        .filter(|j| {
+            j.pack.is_none() && j.peer_id == row.peer_id && j.share_id == row.share_id && j.created_at >= row.created_at
+                && !matches!(j.status, JobStatus::Completed | JobStatus::Canceled)
+        })
+        .map(|j| j.remote_path)
+        .collect();
+    let mut conn = tokio::select! {
+        c = get_conn(inner, peer) => c.ok(),
+        _ = h.cancel.cancelled() => return Err(JobError::Stopped),
+    };
+    let mut list = Vec::new();
+    for group in files.chunks(16) {
+        if h.cancel.is_cancelled() {
+            return Err(JobError::Stopped);
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for f in group.iter().filter(|f| !queued.contains(&f.entry.path)) {
+            let (e, conn, share) = (f.entry.clone(), conn.clone(), row.share_id.clone());
+            set.spawn(async move {
+                let Some(conn) = conn else { return (e, true) };
+                match request(&conn, &Request::Stat { share, path: e.path.clone() }).await {
+                    Ok(Response::Stat { size, mtime_ms, dir: false }) => (PackEntry { size, mtime_ms, ..e }, true),
+                    Err(JobError::Network(_)) => (e, false),
+                    // Gone: its own download will say so.
+                    _ => (e, true),
+                }
+            });
+        }
+        while let Some(r) = set.join_next().await {
+            let Ok((e, reachable)) = r else { continue };
+            if !reachable {
+                conn = None;
+            }
+            list.push((e.path.clone(), pack::local_rel(&p.items, &e), e.size, e.mtime_ms));
+        }
+    }
+    let idxs: Vec<u32> = files.iter().map(|f| f.idx).collect();
+    if !list.is_empty() {
+        let names: Vec<&str> = list.iter().take(5).filter_map(|(p, ..)| p.last().map(|s| s.as_str())).collect();
+        let more = if list.len() > 5 { format!(" and {} more", list.len() - 5) } else { String::new() };
+        inner.log(
+            "warning",
+            &format!(
+                "{}: {} changed or couldn't be read during the transfer and will be downloaded separately: {}{more}",
+                row.display_name,
+                count_files(list.len() as u64),
+                names.join(", ")
+            ),
+            Some(&row.id),
+        );
+        let root = Path::new(&row.temp_path).parent().map(Path::to_path_buf).unwrap_or_default();
+        crate::queue_files(inner, &row.peer_id, &row.share_id, list, &root).map_err(fatal)?;
+    }
+    inner.db.set_pack_state(&row.id, &idxs, PACK_REQUEUED).map_err(fatal)
+}
+
+/// Moves a checked package into place and queues what is left over. Returns
+/// the path to show for the finished download.
+async fn finalize_pack(inner: &Arc<Inner>, h: &Arc<JobHandle>, row: &JobRow) -> Result<PathBuf, JobError> {
+    let (i, r, cancel) = (inner.clone(), row.clone(), h.cancel.clone());
+    let skipped = tokio::task::spawn_blocking(move || pack::place_all(&i.db, &r, &cancel))
+        .await
+        .map_err(|e| JobError::Fatal(e.to_string()))??;
+    if !skipped.is_empty() {
+        requeue_skipped(inner, h, row, skipped).await?;
+    }
+    let r = row.clone();
+    tokio::task::spawn_blocking(move || {
+        pack::clean_up(&r);
+        // The folder itself, or where it was put if that name was a file.
+        let dest = PathBuf::from(&r.dest_path);
+        if dest.is_dir() { dest } else { Path::new(&r.temp_path).parent().map(Path::to_path_buf).unwrap_or(dest) }
+    })
+    .await
+    .map_err(|e| JobError::Fatal(e.to_string()))
+}
+
+/// Where a job's verified blocks go: one partial file, or a package's files.
+enum Store {
+    File(File),
+    Pack(PackStore),
+}
+
+impl Store {
+    fn write_at(&self, block: &[u8], pos: u64) -> io::Result<()> {
+        match self {
+            Store::File(f) => write_all_at(f, block, pos),
+            Store::Pack(p) => p.write_at(block, pos),
+        }
+    }
+    fn read_at(&self, block: &mut [u8], pos: u64) -> io::Result<ReadBack> {
+        match self {
+            Store::File(f) => read_exact_at(f, block, pos).map(|_| ReadBack::Ok),
+            Store::Pack(p) => p.read_at(block, pos),
+        }
+    }
+    fn sync(&self) -> io::Result<()> {
+        match self {
+            Store::File(f) => f.sync_data(),
+            Store::Pack(p) => p.sync(),
+        }
+    }
 }
 
 // ====================================================================== jobs
@@ -607,6 +873,8 @@ pub struct JobHandle {
     peak_bps: Mutex<f64>,
     /// Diagnostics for this run of the job (spawn to exit).
     pub diag: Arc<diag::TransferDiag>,
+    /// Final checks that found something to fetch again (packages).
+    failed_checks: AtomicU32,
 }
 
 impl JobHandle {
@@ -731,6 +999,7 @@ pub fn snapshot(inner: &Inner, row: &JobRow, h: Option<&JobHandle>, peer_name: O
         updated_at: row.updated_at,
         completed_at: row.completed_at,
         route,
+        files: row.pack.as_ref().map_or(0, |p| p.files),
     }
 }
 
@@ -801,6 +1070,7 @@ pub fn spawn_job(inner: &Arc<Inner>, job_id: &str) {
         peak_bps: Mutex::new(row.stats.peak_bps),
         row: Mutex::new(row),
         peer_name,
+        failed_checks: AtomicU32::new(0),
     });
     jobs.insert(job_id.to_string(), h.clone());
     drop(jobs);
@@ -988,6 +1258,15 @@ async fn run_job(inner: &Arc<Inner>, h: &Arc<JobHandle>) {
     // While the sender has this file paused, keep showing that between polls
     // instead of flickering through queued and connecting.
     let mut sender_paused = false;
+    // A package that was already checked only has to be moved into place,
+    // which doesn't need the sender.
+    if h.row.lock().pack.is_some() && inner.db.pack_planned(&h.id).unwrap_or(false) {
+        set_status(inner, h, JobStatus::Verifying, None);
+        if let Err(e) = verify_and_finalize(inner, h).await {
+            finalize_failed(inner, h, e);
+        }
+        return;
+    }
     loop {
         if h.cancel.is_cancelled() {
             return;
@@ -1036,7 +1315,11 @@ async fn run_job(inner: &Arc<Inner>, h: &Arc<JobHandle>) {
             let pc = peer_conn(inner, peer);
             let mut rx = pc.route.subscribe();
             let t = Instant::now();
-            if !rx.borrow().is_direct() {
+            let kind = rx.borrow().kind.clone();
+            if kind == "other" {
+                // A custom transport (tests only): there is no hole to punch.
+                h.diag.hole_punch(diag::HolePunch { wait_ms: 0.0, outcome: "not_applicable_custom_path" });
+            } else if kind != "direct" {
                 let wait = tokio::time::timeout(DIRECT_GRACE, async {
                     loop {
                         if rx.borrow().is_direct() || rx.changed().await.is_err() {
@@ -1115,13 +1398,7 @@ async fn run_job(inner: &Arc<Inner>, h: &Arc<JobHandle>) {
                 match verify_and_finalize(inner, h).await {
                     Ok(true) => return,
                     Ok(false) => continue,
-                    Err(JobError::Stopped) => return,
-                    Err(e) => {
-                        inner.log("error", &format!("{}: {e}", h.row.lock().display_name), Some(&h.id));
-                        set_status(inner, h, JobStatus::NeedsAttention, Some(e.to_string()));
-                        notify_attention(inner, h);
-                        return;
-                    }
+                    Err(e) => return finalize_failed(inner, h, e),
                 }
             }
             Err(JobError::Stopped) => return,
@@ -1176,6 +1453,15 @@ async fn run_job(inner: &Arc<Inner>, h: &Arc<JobHandle>) {
     }
 }
 
+fn finalize_failed(inner: &Inner, h: &JobHandle, e: JobError) {
+    if matches!(e, JobError::Stopped) {
+        return;
+    }
+    inner.log("error", &format!("{}: {e}", h.row.lock().display_name), Some(&h.id));
+    set_status(inner, h, JobStatus::NeedsAttention, Some(e.to_string()));
+    notify_attention(inner, h);
+}
+
 fn notify_attention(inner: &Inner, h: &JobHandle) {
     let name = h.row.lock().display_name.clone();
     inner.notify("Transfer needs attention", &format!("{name} stopped. Open Bifrost for details."));
@@ -1225,23 +1511,33 @@ async fn transfer_pass(inner: &Arc<Inner>, h: &Arc<JobHandle>, conn: &Connection
     d.observe_route(diag::route_label(&r.kind), r.rtt_ms);
 
     // The sender's file must still be the exact version this job started with.
+    // (In a package that is checked file by file, as it is read.)
     let t = Instant::now();
-    let resp = request(conn, &Request::Stat { share: row.share_id.clone(), path: row.remote_path.clone() }).await;
-    d.stages.stat_request.record(t.elapsed());
-    let resp = resp.inspect_err(|e| d.error(job_err_cat(e)))?;
-    match resp {
-        Response::Stat { size, mtime_ms, dir } if !dir && size == row.size && mtime_ms == row.mtime_ms => {}
-        Response::Stat { .. } => {
-            d.error(diag::ErrCat::SourceChanged);
-            return Err(JobError::SourceChanged);
+    if let Some(p) = &row.pack {
+        let r = check_pack(inner, conn, peer, &row, p).await;
+        d.stages.stat_request.record(t.elapsed());
+        r.inspect_err(|e| d.error(job_err_cat(e)))?;
+    } else {
+        let resp = request(conn, &Request::Stat { share: row.share_id.clone(), path: row.remote_path.clone() }).await;
+        d.stages.stat_request.record(t.elapsed());
+        let resp = resp.inspect_err(|e| d.error(job_err_cat(e)))?;
+        match resp {
+            Response::Stat { size, mtime_ms, dir } if !dir && size == row.size && mtime_ms == row.mtime_ms => {}
+            Response::Stat { .. } => {
+                d.error(diag::ErrCat::SourceChanged);
+                return Err(JobError::SourceChanged);
+            }
+            _ => return Err(JobError::Network("Unexpected reply.".into())),
         }
-        _ => return Err(JobError::Network("Unexpected reply.".into())),
     }
 
     let r2 = row.clone();
     let inner2 = inner.clone();
     let t = Instant::now();
-    let file = tokio::task::spawn_blocking(move || prepare_partial(&inner2, &r2))
+    let file = tokio::task::spawn_blocking(move || match r2.pack {
+        Some(_) => PackStore::prepare(&inner2.db, &r2).map(Store::Pack),
+        None => prepare_partial(&inner2, &r2).map(Store::File),
+    })
         .await
         .map_err(|e| JobError::Fatal(e.to_string()))?;
     d.stages.prepare_partial.record(t.elapsed());
@@ -1527,7 +1823,7 @@ async fn fetch_chunk(
     inner: &Arc<Inner>,
     conn: &Connection,
     lane: Option<&Arc<mmc::Lane>>,
-    file: &Arc<File>,
+    file: &Arc<Store>,
     row: &JobRow,
     idx: u64,
     cancel: &CancellationToken,
@@ -1568,7 +1864,7 @@ async fn fetch_chunk_inner(
     inner: &Arc<Inner>,
     conn: &Connection,
     lane: Option<&Arc<mmc::Lane>>,
-    file: &Arc<File>,
+    file: &Arc<Store>,
     row: &JobRow,
     idx: u64,
     cancel: &CancellationToken,
@@ -1608,9 +1904,17 @@ async fn fetch_chunk_inner(
     // Streams open to this sender (all jobs) when this one started.
     d.c.conn_streams_peak.fetch_max(pc.streams.current(), Ordering::Relaxed);
     let t = Instant::now();
-    let wrote = write_frame(
-        &mut send,
-        &Request::Chunk {
+    let have = h.done_bytes().min(row.size);
+    let req = match &row.pack {
+        Some(p) => Request::PackChunk {
+            share: row.share_id.clone(),
+            pack: p.id.clone(),
+            chunk_size: row.chunk_size,
+            index: idx,
+            from: done,
+            have,
+        },
+        None => Request::Chunk {
             share: row.share_id.clone(),
             path: row.remote_path.clone(),
             size: row.size,
@@ -1618,9 +1922,10 @@ async fn fetch_chunk_inner(
             chunk_size: row.chunk_size,
             index: idx,
             from: done,
-            have: Some(h.done_bytes().min(row.size)),
+            have: Some(have),
         },
-    )
+    };
+    let wrote = write_frame(&mut send, &req)
     .await
     .and_then(|_| send.finish().map_err(anyhow::Error::from));
     d.stages.request_write.record(t.elapsed());
@@ -1690,21 +1995,41 @@ async fn fetch_chunk_inner(
     }
     while done < len {
         let n = ((len - done) as usize).min(BLOCK);
-        let w = inner.download_limiter.acquire(n).await;
+        // Read wait for this block, recorded once per block or per second of
+        // waiting (on drop too, so early returns are counted).
+        let mut acc = ReadAcc { d, wait: Duration::ZERO };
+        // How the block travels: `m` bytes, compressed or as they are.
+        let (mut m, mut zstd) = (n, false);
+        let mut skipped: Vec<u32> = Vec::new();
+        if let Store::Pack(p) = &**file {
+            let mut head = [0u8; PACK_HEAD];
+            read_live(&mut recv, &mut head, conn_rx, cancel, &mut acc, trace, cat).await?;
+            let inside: HashSet<u32> = p.layout.entries_in(base + done, n).collect();
+            let Ok((z, count, stored)) = PackBlock::decode_head(&head, n, inside.len()) else {
+                let _ = recv.stop(VarInt::from_u32(0));
+                return Err(ChunkError::Corrupt);
+            };
+            (m, zstd) = (stored, z);
+            let mut list = vec![0u8; count * 4];
+            read_live(&mut recv, &mut list, conn_rx, cancel, &mut acc, trace, cat).await?;
+            skipped = list.chunks_exact(4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]])).collect();
+            if !skipped.iter().all(|i| inside.contains(i)) {
+                let _ = recv.stop(VarInt::from_u32(0));
+                return Err(ChunkError::Corrupt);
+            }
+        }
+        let w = inner.download_limiter.acquire(m).await;
         if !w.is_zero() {
-            d.stages.limiter_wait.record_bytes(w, n as u64);
+            d.stages.limiter_wait.record_bytes(w, m as u64);
             d.c.limiter_waits.fetch_add(1, Ordering::Relaxed);
             trace.limiter(w);
         }
         let mut arriving = Arriving(&h.arriving, 0);
-        // Read wait for this block, recorded once per block or per second of
-        // waiting (on drop too, so early returns are counted).
-        let mut acc = ReadAcc { d, wait: Duration::ZERO };
         let mut got = 0usize;
-        while got < n {
+        while got < m {
             let t = Instant::now();
             let r = tokio::select! {
-                r = wait_live(recv.read(&mut buf[got..n]), conn_rx, STALL_TIMEOUT) => r,
+                r = wait_live(recv.read(&mut buf[got..m]), conn_rx, STALL_TIMEOUT) => r,
                 _ = cancel.cancelled() => {
                     let _ = recv.stop(VarInt::from_u32(0));
                     return Err(JobError::Stopped.into());
@@ -1746,40 +2071,27 @@ async fn fetch_chunk_inner(
                 }
             }
         }
-        let t = Instant::now();
-        tokio::select! {
-            r = wait_live(recv.read_exact(&mut want), conn_rx, STALL_TIMEOUT) => {
-                let rd = t.elapsed();
-                acc.wait += rd;
-                trace.read_wait(rd);
-                match r {
-                    None => {
-                        *cat = Some(C::StallTimeout);
-                        return Err(JobError::Network("No data arrived for 90 seconds.".into()).into());
-                    }
-                    Some(r) => r.map_err(|e| {
-                        *cat = Some(diag::classify_read_exact(&e));
-                        net(e)
-                    })?,
-                }
-            }
-            _ = cancel.cancelled() => {
-                let _ = recv.stop(VarInt::from_u32(0));
-                return Err(JobError::Stopped.into());
-            }
-        }
+        read_live(&mut recv, &mut want, conn_rx, cancel, &mut acc, trace, cat).await?;
         drop(acc);
         // Verify, then write; nothing unverified ever counts as progress.
         let f = file.clone();
         let pos = base + done;
+        let marks = (!skipped.is_empty()).then(|| (inner.clone(), row.id.clone(), skipped));
         let queued = Instant::now();
         let (b, r, hash_d, write_d) = tokio::task::spawn_blocking(move || {
-            let b = buf;
+            let mut b = buf;
             let t = Instant::now();
-            let got = *blake3::hash(&b[..n]).as_bytes();
+            let whole = !zstd || pack::unpack(&mut b, m, n);
+            let ok = whole && *blake3::hash(&b[..n]).as_bytes() == want;
             let hash_d = t.elapsed();
             let t = Instant::now();
-            let r = if got != want { Ok(false) } else { write_all_at(&f, &b[..n], pos).map(|_| true) };
+            // Files the sender had to leave out are noted before the block
+            // counts as received, so they can't be taken for complete.
+            let noted = match &marks {
+                Some((inner, id, list)) if ok => inner.db.set_pack_state(id, list, PACK_SKIPPED).map_err(io::Error::other),
+                _ => Ok(()),
+            };
+            let r = noted.and_then(|_| if ok { f.write_at(&b[..n], pos).map(|_| true) } else { Ok(false) });
             let write_d = t.elapsed();
             (b, r, hash_d, write_d)
         })
@@ -1848,13 +2160,46 @@ async fn fetch_chunk_inner(
     Ok(())
 }
 
+/// Fills `buf` from a chunk stream, with the same stall rules as the data.
+async fn read_live(
+    recv: &mut iroh::endpoint::RecvStream,
+    buf: &mut [u8],
+    conn_rx: &AtomicU64,
+    cancel: &CancellationToken,
+    acc: &mut ReadAcc<'_>,
+    trace: &mut diag::ChunkTrace,
+    cat: &mut Option<diag::ErrCat>,
+) -> Result<(), ChunkError> {
+    let t = Instant::now();
+    let r = tokio::select! {
+        r = wait_live(recv.read_exact(buf), conn_rx, STALL_TIMEOUT) => Some(r),
+        _ = cancel.cancelled() => None,
+    };
+    acc.wait += t.elapsed();
+    trace.read_wait(t.elapsed());
+    match r {
+        None => {
+            let _ = recv.stop(VarInt::from_u32(0));
+            Err(JobError::Stopped.into())
+        }
+        Some(None) => {
+            *cat = Some(diag::ErrCat::StallTimeout);
+            Err(JobError::Network("No data arrived for 90 seconds.".into()).into())
+        }
+        Some(Some(r)) => r.map_err(|e| {
+            *cat = Some(diag::classify_read_exact(&e));
+            net(e).into()
+        }),
+    }
+}
+
 /// Saves progress: flush the file to disk, then record finished chunks and
 /// the verified prefix of unfinished ones. Runs until all workers stop, so a
 /// pause or disconnect always saves what was received.
 async fn commit_loop(
     inner: Arc<Inner>,
     h: Arc<JobHandle>,
-    file: Arc<File>,
+    file: Arc<Store>,
     mut rx: mpsc::UnboundedReceiver<Progress>,
     mut committed: HashMap<u64, u64>,
 ) -> Result<(), JobError> {
@@ -1883,7 +2228,7 @@ async fn commit_loop(
             let t = Instant::now();
             let synced = tokio::task::spawn_blocking(move || {
                 let t = Instant::now();
-                (f.sync_data(), t.elapsed())
+                (f.sync(), t.elapsed())
             })
             .await
             .map_err(|e| JobError::Fatal(e.to_string()))?;
@@ -1921,6 +2266,10 @@ async fn commit_loop(
 /// Returns Ok(false) if some chunks were bad and must be fetched again.
 async fn verify_and_finalize(inner: &Arc<Inner>, h: &Arc<JobHandle>) -> Result<bool, JobError> {
     let row = h.row.lock().clone();
+    if row.pack.is_some() && inner.db.pack_planned(&row.id).map_err(|e| JobError::Fatal(e.to_string()))? {
+        let shown = finalize_pack(inner, h, &row).await?;
+        return complete(inner, h, &row, &shown);
+    }
     let expected = inner.db.verified_chunks(&row.id).map_err(|e| JobError::Fatal(e.to_string()))?;
     if (expected.len() as u64) < row.total_chunks {
         return Ok(false);
@@ -1932,7 +2281,18 @@ async fn verify_and_finalize(inner: &Arc<Inner>, h: &Arc<JobHandle>) -> Result<b
     let verify_start = Instant::now();
     let bad = tokio::task::spawn_blocking(move || -> Result<Vec<u64>, JobError> {
         let st = &hd.diag.stages;
-        let f = File::open(&row2.temp_path).map_err(|e| disk_err(e, "verifying"))?;
+        let store = match row2.pack {
+            Some(_) => {
+                let files = inner2.db.pack_files(&row2.id).map_err(|e| JobError::Fatal(e.to_string()))?;
+                Store::Pack(PackStore::new(&row2, &files)?)
+            }
+            None => Store::File(File::open(&row2.temp_path).map_err(|e| disk_err(e, "verifying"))?),
+        };
+        // A file of a package that is gone again each time it was fetched
+        // (usually removed by a virus scanner) is left to a download of its
+        // own, so it can't hold up everything else.
+        let give_up = hd.failed_checks.load(Ordering::Relaxed) >= 2;
+        let mut gone: Vec<u32> = Vec::new();
         let mut buf = vec![0u8; BLOCK];
         let mut bad = Vec::new();
         let total = expected.len() as u64;
@@ -1945,10 +2305,13 @@ async fn verify_and_finalize(inner: &Arc<Inner>, h: &Arc<JobHandle>) -> Result<b
             let mut blocks: Vec<[u8; 32]> = Vec::new();
             let mut pos = idx * row2.chunk_size;
             let mut remaining = chunk_len(&row2, *idx);
+            let mut missing: Vec<u32> = Vec::new();
             while remaining > 0 {
                 let k = (remaining as usize).min(BLOCK);
                 let t = Instant::now();
-                read_exact_at(&f, &mut buf[..k], pos).map_err(|e| disk_err(e, "verifying"))?;
+                if let ReadBack::Missing(m) = store.read_at(&mut buf[..k], pos).map_err(|e| disk_err(e, "verifying"))? {
+                    missing.extend(m);
+                }
                 st.final_read.record_bytes(t.elapsed(), k as u64);
                 let t = Instant::now();
                 if *scheme == crate::db::SCHEME_BLOCKS {
@@ -1965,13 +2328,19 @@ async fn verify_and_finalize(inner: &Arc<Inner>, h: &Arc<JobHandle>) -> Result<b
             } else {
                 *whole.finalize().as_bytes()
             };
-            if &got != want {
+            if !missing.is_empty() && give_up {
+                // The chunk's other files were checked when they arrived.
+                gone.extend(missing);
+            } else if &got != want || !missing.is_empty() {
                 bad.push(*idx);
             }
             if last_emit.elapsed() > Duration::from_millis(400) || n as u64 + 1 == total {
                 last_emit = Instant::now();
                 inner2.emit(CoreEvent::IntegrityProgress { job_id: row2.id.clone(), checked: n as u64 + 1, total });
             }
+        }
+        if !gone.is_empty() {
+            inner2.db.set_pack_state(&row2.id, &gone, PACK_SKIPPED).map_err(|e| JobError::Fatal(e.to_string()))?;
         }
         Ok(bad)
     })
@@ -1981,6 +2350,7 @@ async fn verify_and_finalize(inner: &Arc<Inner>, h: &Arc<JobHandle>) -> Result<b
     let bad: Vec<u64> = bad?;
 
     if !bad.is_empty() {
+        h.failed_checks.fetch_add(1, Ordering::Relaxed);
         h.diag.note(format!("observation: {} chunk(s) failed the final re-read check and were queued again", bad.len()));
         h.diag.c.chunk_retries.fetch_add(bad.len() as u64, Ordering::Relaxed);
         let bad_bytes: u64 = bad.iter().map(|i| chunk_len(&row, *i)).sum();
@@ -1995,9 +2365,14 @@ async fn verify_and_finalize(inner: &Arc<Inner>, h: &Arc<JobHandle>) -> Result<b
         return Ok(false);
     }
 
+    let t = Instant::now();
+    if row.pack.is_some() {
+        let shown = finalize_pack(inner, h, &row).await?;
+        h.diag.stages.rename.record(t.elapsed());
+        return complete(inner, h, &row, &shown);
+    }
     let dest = PathBuf::from(&row.dest_path);
     let temp = row.temp_path.clone();
-    let t = Instant::now();
     let final_path = tokio::task::spawn_blocking(move || -> Result<PathBuf, JobError> {
         let target = unique_path(&dest);
         std::fs::rename(&temp, &target).map_err(|e| disk_err(e, "renaming the finished file"))?;
@@ -2006,6 +2381,11 @@ async fn verify_and_finalize(inner: &Arc<Inner>, h: &Arc<JobHandle>) -> Result<b
     .await
     .map_err(|e| JobError::Fatal(e.to_string()))??;
     h.diag.stages.rename.record(t.elapsed());
+    complete(inner, h, &row, &final_path)
+}
+
+/// Marks a job complete and tells everyone.
+fn complete(inner: &Arc<Inner>, h: &Arc<JobHandle>, row: &JobRow, final_path: &Path) -> Result<bool, JobError> {
     let final_s = final_path.to_string_lossy().to_string();
     inner.db.set_job_completed(&row.id, &final_s).map_err(|e| JobError::Fatal(e.to_string()))?;
     {
@@ -2019,8 +2399,15 @@ async fn verify_and_finalize(inner: &Arc<Inner>, h: &Arc<JobHandle>) -> Result<b
     h.verified.store(row.size, Ordering::Relaxed);
     h.inflight.store(0, Ordering::Relaxed);
     emit_job(inner, h);
-    record_received(inner, &row, h);
-    inner.log("success", &format!("Downloaded and verified {} ({})", row.display_name, human_bytes(row.size)), Some(&row.id));
+    record_received(inner, row, h);
+    let what = match &row.pack {
+        Some(p) => {
+            let _ = inner.db.delete_pack_files(&row.id);
+            format!("{}, {}", count_files(p.files), human_bytes(row.size))
+        }
+        None => human_bytes(row.size),
+    };
+    inner.log("success", &format!("Downloaded and verified {} ({what})", row.display_name), Some(&row.id));
     inner.notify("Transfer complete", &format!("{} was downloaded and verified.", row.display_name));
     debug!("job {} complete", row.id);
     Ok(true)
@@ -2050,14 +2437,18 @@ fn record_received(inner: &Arc<Inner>, row: &JobRow, h: &Arc<JobHandle>) {
     let fingerprint = inner.db.file_fingerprint(&row.id).unwrap_or_default();
     let blocks = row.size.div_ceil(BLOCK as u64);
     let finished_at = now_ms();
+    let (name, ext) = match &row.pack {
+        Some(p) => (pack::history_name(&row.display_name, p.files), pack::HISTORY_EXT.to_string()),
+        None => (row.display_name.clone(), ext_of(&row.display_name)),
+    };
     if settings.history_on() {
         let entry = HistoryRow {
             id: format!("r-{}", row.id),
             direction: "received".into(),
             peer_id: row.peer_id.clone(),
             peer_name: h.peer_name.clone(),
-            name: if settings.history_names { row.display_name.clone() } else { String::new() },
-            ext: ext_of(&row.display_name),
+            name: if settings.history_names { name } else { String::new() },
+            ext,
             size: row.size,
             started_at: row.created_at,
             finished_at,
@@ -2072,7 +2463,7 @@ fn record_received(inner: &Arc<Inner>, row: &JobRow, h: &Arc<JobHandle>) {
     let Ok(peer) = row.peer_id.parse::<EndpointId>() else { return };
     let receipt = Request::Receipt {
         share: row.share_id.clone(),
-        path: row.remote_path.clone(),
+        path: row.pack.as_ref().map_or_else(|| row.remote_path.clone(), |p| pack::key_path(&p.id)),
         size: row.size,
         job: row.id.clone(),
         fingerprint,

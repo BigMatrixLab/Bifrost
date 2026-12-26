@@ -400,6 +400,19 @@ pub fn backoff(attempt: u32) -> Duration {
     Duration::from_millis(capped / 2 + jitter)
 }
 
+/// "1 file", "1,540 files".
+pub fn count_files(n: u64) -> String {
+    let digits = n.to_string();
+    let mut s = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            s.push(',');
+        }
+        s.push(c);
+    }
+    format!("{s} file{}", if n == 1 { "" } else { "s" })
+}
+
 pub fn human_bytes(b: u64) -> String {
     const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
     let mut v = b as f64;
